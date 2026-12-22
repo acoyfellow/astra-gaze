@@ -6,14 +6,14 @@ import worker from '../src/worker.js';
 const request=(path,init)=>worker.fetch(new Request('https://test.invalid'+path,init));
 const page=await request('/');
 assert.equal(page.headers.get('permissions-policy'),'camera=(self)');
-assert.equal((await (await request('/status.json')).json()).version,'0.3.0');
+assert.equal((await (await request('/status.json')).json()).version,'0.4.0');
 assert.match(await (await request('/llms.txt')).text(),/holdout|leave-one-location/i);
 assert.equal((await (await request('/mcp',{method:'POST',body:JSON.stringify({method:'tools/list',id:1})})).json()).result.tools[0].name,'gaze_status');
 const js=(await page.text()).split('<script type="module">')[1].split('</script>')[0].replace(/^import .*;$/m,'');
 const no=()=>{},classList={add:no,remove:no,toggle:no},g=new Proxy({},{get:()=>no});
 function el(){return {style:{},classList,remove:no,appendChild:no,getContext:()=>g,setAttribute:no,getBoundingClientRect:()=>({left:0,top:0,width:10,height:10})};}
 const document={getElementById:el,body:el(),querySelectorAll:()=>[],createElement:el};
-const c={document,assert,innerWidth:1440,innerHeight:900,outerHeight:980,window:{addEventListener:no},screen:{width:1440},performance:{now:()=>c.time},time:0};
+const c={document,assert,innerWidth:1440,innerHeight:900,outerHeight:980,window:{addEventListener:no,screenX:200,screenY:40},screen:{width:1440,height:900,availLeft:0,availTop:0},performance:{now:()=>c.time},time:0};
 vm.runInNewContext(js+`
 running=true;startCalibration();
 // Fixed camera geometry: one-pixel iris motion has the same scale on both axes.
@@ -56,5 +56,10 @@ const p=[400,370],v=predict(model,synthetic(p,5));assert.ok(Math.hypot(v[0]-400,
 const altered=anchors.map((r,i)=>i===2?{...r,target:[390,390]}:r);
 const bad=validate(altered,sweep);assert.deepEqual(bad.residuals[2].predicted,report.residuals[2].predicted);assert.ok(bad.rmsePx>90);
 assert.ok(validate(anchors.map(r=>({...r,f:{...r.f,v:0}})),sweep).weak);
+// Verify window.screenX/screenY shifts camera origin ox/oy accurately
+assert.equal(geometry.ox, 1440/2 - 200);
+assert.ok(geometry.oy < -(40 + 80));
+window.screenX = 500; syncWindowOrigin();
+assert.equal(geometry.ox, 1440/2 - 500);
 `,c);
 console.log('PASS served module, HTTP routes, blink, MAD trim, automatic calibration, ray round-trip, LOO isolation and weak signal');

@@ -17,7 +17,7 @@ const BENCH = {
 };
 
 const LLMS_TXT = `# astra-gaze
-> v3 local webcam pointer. Automatic 13-anchor calibration and center head sweep, robust eye rays and leave-one-location-out validation. Distance, height and angles are approximate. No camera upload.
+> v4 local webcam pointer with real window screenX/screenY camera geometry, fullscreen mode, camera-mount presets, progress ring, and grouped LOO validation. Automatic 13-anchor calibration and center head sweep, robust eye rays and leave-one-location-out validation. Distance, height and angles are approximate. No camera upload.
 
 - Live app: https://gaze.customer0.dev/
 - Canonical Spore: https://spore.customer0.dev/acoyfellow/astra-gaze
@@ -98,6 +98,10 @@ const PAGE = String.raw`<!doctype html>
     position: fixed; z-index: 40; display: none; width: 28px; height: 28px; border-radius: 50%;
     transform: translate(-50%, -50%); border: 2px solid var(--field); background: rgba(56,189,248,0.2); pointer-events: none;
   }
+  #calRing {
+    position: fixed; z-index: 39; display: none; width: 46px; height: 46px;
+    transform: translate(-50%, -50%); pointer-events: none;
+  }
   #calDot::after {
     content: ""; position: absolute; left: 50%; top: 50%; width: 6px; height: 6px;
     transform: translate(-50%, -50%); border-radius: 50%; background: var(--ink);
@@ -135,7 +139,7 @@ const PAGE = String.raw`<!doctype html>
   /* Keep the playing video in layout for WebKit video callbacks. */
   #camWrap[hidden],body.calibrating #camWrap {display:block;visibility:visible;width:4px;height:4px;overflow:hidden;opacity:.01;pointer-events:none;right:0;bottom:0}
   #calPrompt {min-width:min(480px,90vw);pointer-events:none} body.calibrating #hud,body.calibrating #helpBar {visibility:hidden}
-  #welcome {max-height:70vh;overflow:auto} input[type=number]{width:65px;color:inherit;border:1px solid #38383d;background:#19191b;padding:5px}
+  #welcome {max-height:70vh;overflow:auto} input[type=number],select{color:inherit;border:1px solid #38383d;background:#19191b;padding:5px;border-radius:4px;font:12px var(--mono)} input[type=number]{width:65px}
   #fallback {position:fixed;inset:25%;height:50%;width:50%;z-index:100;user-select:text}
   @media(max-width:800px){#helpBar{display:none} #hud{top:3px;left:3px;right:3px;padding:6px} .hud-left,.hud-right{gap:5px} #quality{bottom:4px} #camWrap{right:4px;bottom:4px}}
 </style>
@@ -143,7 +147,7 @@ const PAGE = String.raw`<!doctype html>
 <body>
   <div id="hud">
     <div class="hud-left">
-      <span class="brand">astra-gaze / 03</span>
+      <span class="brand">astra-gaze / 04</span>
       <span class="stat">fps<b id="sFps">—</b></span>
       <span class="stat">infer<b id="sInfer">—</b></span>
       <span class="stat">dist<b id="sDist" class="field">—</b></span>
@@ -154,6 +158,7 @@ const PAGE = String.raw`<!doctype html>
     <div class="hud-right">
       <button id="btnStart" class="primary">Start camera</button>
       <button id="btnCal" disabled>Calibrate</button>
+      <button id="btnFs">Fullscreen (F)</button>
       <button id="debug" aria-pressed="false">Diagnostics</button>
       <label><input type="checkbox" id="dual" checked> Raw</label>
       <button id="copy">Copy diagnostics JSON</button>
@@ -165,12 +170,21 @@ const PAGE = String.raw`<!doctype html>
       <h1>Calibrate your webcam pointer</h1>
       <p>Maximize the window, light your face evenly and sit about 50–65 cm away. Keep your head still and follow 13 dots with your eyes. Each advances automatically after a steady hold. At the amber dot, keep looking at center and gently nod, lean forward and return (~13 seconds total).</p>
       <p>For estimated degrees and eye position, enter the lit width of the whole display, not the browser window. Assumes a centered webcam above the display, typical face size and lens.</p>
-      <p><label>Display width <input id="widthCm" type="number" min="15" max="150" step="0.1" value="30.2"> cm</label></p>
+      <p style="display:flex;flex-wrap:wrap;gap:10px;align-items:center">
+        <label>Display width <input id="widthCm" type="number" min="15" max="150" step="0.1" value="30.2"> cm</label>
+        <label>Camera <select id="camMount">
+          <option value="top" selected>Top-center (MacBook / webcam above)</option>
+          <option value="bottom">Below screen (laptop under monitor)</option>
+          <option value="left">Left of screen</option>
+          <option value="right">Right of screen</option>
+        </select></label>
+        <label>Bezel <input id="bezelCm" type="number" min="0" max="20" step="0.2" value="0.8"> cm</label>
+      </p>
       <p>Amber is raw; blue is filtered. Space or a deliberate wink hits a target. Hold Shift and use the arrow keys for fine aim. D toggles diagnostics. Camera frames stay in this tab; Copy exports derived numbers only.</p>
       <button id="btnStart2" class="primary">Start camera now</button>
     </div>
   </div>
-  <div id="calDot"></div>
+  <svg id="calRing" viewBox="0 0 46 46"><circle cx="23" cy="23" r="19" fill="none" stroke="rgba(56,189,248,0.18)" stroke-width="3"/><circle id="calArc" cx="23" cy="23" r="19" fill="none" stroke="#4ade80" stroke-width="3" stroke-linecap="round" stroke-dasharray="119.38" stroke-dashoffset="119.38" transform="rotate(-90 23 23)"/></svg><div id="calDot"></div>
   <div id="calPrompt"></div><div id="raw" hidden></div><div id="quality" role="status" hidden></div>
   <textarea id="fallback" aria-label="Copy manually then press Escape" readonly hidden></textarea>
   <div id="reticle"></div>
@@ -395,20 +409,51 @@ function showPanel(show) {
   panel.hidden=!show; $('debug').setAttribute('aria-pressed',String(show));
   $('debug').textContent=show?'Hide diagnostics':'Diagnostics';
 }
+const calRing=$('calRing'), calArc=$('calArc'), camMountInput=$('camMount'), bezelInput=$('bezelCm');
+function computeGeometry() {
+  const displayCm=clamp(+widthInput?.value || 30.2,15,150);
+  const bezelCm=clamp(Number.isFinite(parseFloat(bezelInput?.value))?parseFloat(bezelInput.value):0.8,0,20);
+  const mount=camMountInput?.value || 'top';
+  const cm=displayCm/Math.max(320,screen.width);
+  const wx=(typeof window.screenX==='number'?window.screenX:0)-(screen.availLeft||0);
+  const wy=(typeof window.screenY==='number'?window.screenY:0)-(screen.availTop||0);
+  const chromeTop=document.fullscreenElement?0:Math.max(0,outerHeight-innerHeight);
+  // Real camera position in viewport CSS px relative to the current browser window
+  let ox=screen.width/2-wx;
+  let oy=-(wy+chromeTop)-bezelCm/cm;
+  if(mount==='bottom'){ oy=screen.height-(wy+chromeTop)+bezelCm/cm; }
+  else if(mount==='left'){ ox=-wx-bezelCm/cm; oy=screen.height/2-(wy+chromeTop); }
+  else if(mount==='right'){ ox=screen.width-wx+bezelCm/cm; oy=screen.height/2-(wy+chromeTop); }
+  return {w:innerWidth,h:innerHeight,displayCm,bezelCm,mount,screenWidth:screen.width,cm,
+    wx,wy,chromeTop,ox,oy,focalRatio:.87,canthiCm:9.2};
+}
+function syncWindowOrigin() {
+  if(!geometry) return;
+  const g=computeGeometry();
+  geometry.wx=g.wx; geometry.wy=g.wy; geometry.chromeTop=g.chromeTop;
+  geometry.ox=g.ox; geometry.oy=g.oy;
+}
+function setRingProgress(frac) {
+  if(!calArc) return;
+  const f=clamp(frac,0,1);
+  calArc.style.strokeDashoffset=String(119.38*(1-f));
+}
+function toggleFullscreen() {
+  if(document.fullscreenElement) document.exitFullscreen?.().catch(()=>{});
+  else document.documentElement.requestFullscreen?.().catch(()=>{});
+}
 function startCalibration() {
   if(!running) return;
-  const displayCm=clamp(+widthInput.value || 30.2,15,150);
-  geometry={w:innerWidth,h:innerHeight,displayCm,screenWidth:screen.width,cm:displayCm/screen.width,
-    ox:innerWidth/2,oy:-Math.max(0,outerHeight-innerHeight),focalRatio:.87,canthiCm:9.2};
+  geometry=computeGeometry();
   paused=false;dropPointer(); model=report=null; quality.hidden=map.hidden=true;
   frames=[];anchors=[];sweep=[];index=0;blockedUntil=0;lostCount=0;
   $('welcome')?.remove(); targets.forEach(el=>el.remove());targets=[];
-  document.body.classList.add('calibrating'); calDot.style.display=calPrompt.style.display='block';
+  document.body.classList.add('calibrating'); calDot.style.display=calRing.style.display=calPrompt.style.display='block';
   positionPoint();
 }
 function positionPoint() {
   since=performance.now();samples=[];stage=index<pts.length?'hold':'sweep';
-  const moving=stage==='sweep';place(calDot,cssPoint(moving?pts[0]:pts[index]));
+  const moving=stage==='sweep';const pt=cssPoint(moving?pts[0]:pts[index]);place(calDot,pt);place(calRing,pt);setRingProgress(0);
   calDot.style.borderColor=moving?'#fbbf24':'#38bdf8';
   // Keep instructions away from the active dot, including bottom-center.
   calPrompt.style.bottom=!moving && pts[index][1]>.62?'auto':'5%';
@@ -421,7 +466,7 @@ function promptFor(reason) {
   calPrompt.textContent=label+' · '+(reason || (stage==='sweep'?'amber':'hold still'))+' · Esc cancels';
 }
 function exitCalibration(){
-  document.body.classList.remove('calibrating');stage='idle';calDot.style.display=calPrompt.style.display='none';
+  document.body.classList.remove('calibrating');stage='idle';calDot.style.display=calRing.style.display=calPrompt.style.display='none';
 }
 function finish() {
   exitCalibration(); report=validate(anchors,sweep);report.rejectedFrames=lostCount;
@@ -437,18 +482,20 @@ function finish() {
 function collect(f,now,reason) {
   const elapsed=now-since;
   if(elapsed>14000){cancel('Not enough stable frames. Face the light and move closer');return;}
-  if(reason){lostCount++;samples=[];promptFor(reason);return;}
+  if(reason){lostCount++;samples=[];setRingProgress(0);promptFor(reason);return;}
   if(elapsed<(index===0?650:350)) {promptFor('settling');return;}
   samples.push({f,t:now});
   if(stage==='sweep') {
     if(samples.length>=3 && now-samples[0].t>=155) {
       sweep.push({f:center(samples.map(x=>x.f)),target:cssPoint(pts[0]),id:0});samples=[];
     }
-    promptFor(Math.min(100,Math.round(100*elapsed/3100))+'%');
+    const pct=Math.min(1,elapsed/3100);setRingProgress(pct);
+    const dz=sweep.length?range(sweep.map(x=>x.f),'z'):0, dp=sweep.length?range(sweep.map(x=>x.f),'pitch'):0;
+    promptFor(Math.round(pct*100)+'% · ΔZ '+fmt(dz,1)+'cm · Δpitch '+fmt(dp,1)+'°');
     if(elapsed>=3100 && sweep.length>=4)finish();return;
   }
   samples=samples.filter(x=>now-x.t<1100);
-  promptFor(elapsed>2500?'hold steady · use brighter light':'sampling');
+  setRingProgress(samples.length?Math.min(1,(now-samples[0].t)/300):0);promptFor(elapsed>2500?'hold steady · use brighter light':'sampling');
   if(samples.length<5 || now-samples[0].t<300)return;
   const rows=samples.map(x=>x.f),keys=['u','v','du','dv','yaw','pitch','z'];
   const bounds=keys.map((k,i)=>[k,avg(rows,k),Math.max(i < 4 ? .012 : 1,3*mad(rows,k))]);
@@ -496,7 +543,8 @@ function diagnose(res,f,reason,record) {
     lines.push('Iris Ø X/Y  '+fmt(f.irisX)+' / '+fmt(f.irisY)+' camera px',
       '|L−R| '+fmt(Math.hypot(f.du,f.dv)*f.width,2)+' px · blink '+fmt(f.lBlink,2)+' / '+fmt(f.rBlink,2),
       'Yaw/pitch/roll '+[f.yaw,f.pitch,f.roll].map(v=>fmt(v)+'°').join(' / '),
-      'Z ~'+fmt(f.z)+' cm · height ~'+fmt(-f.ey)+' cm');
+      'Z ~'+fmt(f.z)+' cm · height ~'+fmt(-f.ey)+' cm',
+      'Cam origin ('+fmt(geometry?.ox,0)+', '+fmt(geometry?.oy,0)+') px · '+geometry?.mount+' · win ('+fmt(geometry?.wx,0)+','+fmt(geometry?.wy,0)+')');
   }
   if(report){
     lines.push('Travel X/Y '+report.spans.map(n=>fmt(n,2)).join(' / ')+' camera px',
@@ -539,7 +587,7 @@ function loop(){
   const now=performance.now(),res=landmarker.detectForVideo(cam,now),inferMs=performance.now()-now;
   sInfer.textContent=fmt(inferMs)+' ms';
   fc++;if(now-fpsT0>=500){sFps.textContent=fmt(fc*1000/(now-fpsT0),0)+' Hz';fc=0;fpsT0=now;}
-  const f=extract(res,cam.videoWidth,cam.videoHeight);
+  syncWindowOrigin();const f=extract(res,cam.videoWidth,cam.videoHeight);
   let reason=reject(f);
   if(reason)blockedUntil=now+100;else if(now<blockedUntil) reason='settling';
   if(f){
@@ -583,7 +631,7 @@ function loop(){
   targets.forEach(el=>{const b=el.getBoundingClientRect();el.classList.toggle('hovered',Math.hypot(out.x-b.left-b.width/2,out.y-b.top-b.height/2)<=b.width/2);});
   diagnose(res,f,'',r);
 }
-btnStart.onclick=btnStart2.onclick=startCamera;btnCal.onclick=startCalibration;
+btnStart.onclick=btnStart2.onclick=startCamera;btnCal.onclick=startCalibration;$('btnFs').onclick=toggleFullscreen;
 btnReset.onclick=()=>{hits=0;sHits.textContent='0';};
 function cancel(message){
   exitCalibration();dropPointer();model=null;report=null;map.hidden=true;
@@ -599,6 +647,7 @@ window.addEventListener('keydown',e=>{
     if(stage!=='idle')cancel('Canceled');else{paused=!paused;dropPointer();sState.textContent=paused?'paused':'active';}
   }else if(e.code==='KeyC' && !e.repeat)startCalibration();
   else if(e.code==='KeyD' && !e.repeat)showPanel(panel.hidden);
+  else if(e.code==='KeyF' && !e.repeat)toggleFullscreen();
   else if(e.code==='Space'){
     e.preventDefault();if(lastPtr && !e.repeat && performance.now()-lastGood<250)fireClickAt(...lastPtr);
   }else if(e.key==='Shift' && !e.repeat && lastPtr)filter.enterClutch(lastFeat.yaw,lastFeat.pitch);
@@ -626,7 +675,7 @@ export default {
         url: "https://gaze.customer0.dev/",
         spore: "https://spore.customer0.dev/acoyfellow/astra-gaze",
         github: "https://github.com/acoyfellow/astra-gaze",
-        version: "0.3.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
+        version: "0.4.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
       }, null, 2), { headers: { ...cors, "content-type": "application/json; charset=utf-8" } });
     }
 
@@ -638,13 +687,13 @@ export default {
       const body = await request.json().catch(() => ({}));
       const id = body.id ?? null;
       if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.3.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.4.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/list") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "gaze_status", description: "Return astra-gaze live status and 32-seed benchmark gate metrics", inputSchema: { type: "object", properties: {} } }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/call") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.3.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.4.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }), { headers: { ...cors, "content-type": "application/json" } });
     }
