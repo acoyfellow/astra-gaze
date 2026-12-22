@@ -6,7 +6,7 @@ import worker from '../src/worker.js';
 const request=(path,init)=>worker.fetch(new Request('https://test.invalid'+path,init));
 const page=await request('/');
 assert.equal(page.headers.get('permissions-policy'),'camera=(self)');
-assert.equal((await (await request('/status.json')).json()).version,'0.5.0');
+assert.equal((await (await request('/status.json')).json()).version,'0.5.1');
 assert.match(await (await request('/llms.txt')).text(),/holdout|leave-one-location/i);
 assert.equal((await (await request('/mcp',{method:'POST',body:JSON.stringify({method:'tools/list',id:1})})).json()).result.tools[0].name,'gaze_status');
 const diagLow = await (await request('/api/diagnose',{method:'POST',body:JSON.stringify({calibration:{residuals:[1],spans:[4,0.8],noise:[0.3,0.4],rmseDeg:1.5}})})).json();

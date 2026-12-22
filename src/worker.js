@@ -163,7 +163,7 @@ const PAGE = String.raw`<!doctype html>
 <body>
   <div id="hud">
     <div class="hud-left">
-      <span class="brand">astra-gaze / 05</span>
+      <span class="brand">astra-gaze / 05.1</span>
       <span class="stat">fps<b id="sFps">—</b></span>
       <span class="stat">infer<b id="sInfer">—</b></span>
       <span class="stat">dist<b id="sDist" class="field">—</b></span>
@@ -179,6 +179,7 @@ const PAGE = String.raw`<!doctype html>
       <button id="btnRuler">Scale ruler</button>
       <button id="btnMeasure" disabled>Measure (5-pt)</button>
       <label title="S1 grounded online click adapter"><input type="checkbox" id="s1Adapt" checked> S1 adapt</label>
+      <label title="Vision-Pro-style soft magnetic snap on clickable targets"><input type="checkbox" id="magnet" checked> Magnet</label>
       <button id="debug" aria-pressed="false">Diagnostics</button>
       <label><input type="checkbox" id="dual" checked> Raw</label>
       <button id="copy">Copy diagnostics JSON</button>
@@ -255,7 +256,18 @@ function median(arr) { const s = Float64Array.from(arr).sort(); const m = s.leng
 function alpha(f, dt) { const tau = 1 / (2 * Math.PI * f); return 1 / (1 + tau / Math.max(1e-4, dt)); }
 
 class LiveGazeFilter {
-  constructor() { this.y = null; this.prev = null; this.d = [0, 0]; this.lastT = null; this.state = "idle"; this.lockCenter = null; this.win = []; this.outStreak = 0; this.clutch = false; this.clutchBase = null; this.clutchHead = null; this.fine = null; }
+  constructor() {
+    this.y = null; this.prev = null; this.d = [0, 0]; this.lastT = null;
+    this.state = "idle"; this.lockCenter = null; this.win = [];
+    this.outStreak = 0; this.saccadePending = null;
+    this.lockRadius = 52; this.unlockRadius = 86;
+    this.clutch = false; this.clutchBase = null; this.clutchHead = null; this.fine = null;
+  }
+  setNoiseScale(rmsePx) {
+    const r = Number.isFinite(rmsePx) ? rmsePx : 60;
+    this.lockRadius = clamp(0.65 * r, 42, 95);
+    this.unlockRadius = clamp(1.05 * r, 72, 145);
+  }
   enterClutch(yaw, pitch) { if (!this.y) return; this.clutch = true; this.clutchBase = [...this.y]; this.fine = [...this.y]; this.clutchHead = [yaw, pitch]; }
   exitClutch() { this.clutch = false; this.clutchBase = null; this.fine = null; }
   nudge(dx, dy) { if (this.fine) { this.clutchBase[0] += dx; this.clutchBase[1] += dy; } }
@@ -268,25 +280,49 @@ class LiveGazeFilter {
       return { x: this.fine[0], y: this.fine[1], state: "clutch" };
     }
     if (!this.y) { this.y = [px, py]; this.prev = [px, py]; this.lastT = tSec; this.state = "fixation"; return { x: px, y: py, state: "fixation" }; }
-    const dt = Math.max(1e-3, tSec - this.lastT), disp = Math.hypot(px - this.prev[0], py - this.prev[1]), speed = disp / dt;
-    if (speed > 3000 && disp > 110) { this.y = [px, py]; this.prev = [px, py]; this.d = [0, 0]; this.lastT = tSec; this.lockCenter = null; this.win = [[tSec, px, py]]; this.state = "saccade"; return { x: px, y: py, state: "saccade" }; }
-    const ad = alpha(5.0, dt), dx = (px - this.prev[0]) / dt, dy = (py - this.prev[1]) / dt;
+    const dt = Math.max(1e-3, tSec - this.lastT);
+    const jumpFromOut = Math.hypot(px - this.y[0], py - this.y[1]);
+    // 2-frame confirmed saccade bypass: requires two consecutive frames > 140px away in the same direction (single-frame webcam spikes NEVER teleport)
+    if (jumpFromOut > 145) {
+      if (this.saccadePending && Math.hypot(px - this.saccadePending[0], py - this.saccadePending[1]) < 120) {
+        const mid = [0.5 * (px + this.saccadePending[0]), 0.5 * (py + this.saccadePending[1])];
+        this.y = mid; this.prev = mid; this.d = [0, 0]; this.lastT = tSec;
+        this.lockCenter = null; this.outStreak = 0; this.saccadePending = null;
+        this.win = [[tSec, mid[0], mid[1]]]; this.state = "saccade";
+        return { x: Math.max(0, Math.min(innerWidth, mid[0])), y: Math.max(0, Math.min(innerHeight, mid[1])), state: "saccade" };
+      }
+      this.saccadePending = [px, py];
+    } else {
+      this.saccadePending = null;
+    }
+
+    // Smooth One-Euro filter tuned for 30-60 Hz webcams (dead-calm during fixation, responsive on motion)
+    const ad = alpha(2.2, dt), dx = (px - this.prev[0]) / dt, dy = (py - this.prev[1]) / dt;
     this.d = [this.d[0] + ad * (dx - this.d[0]), this.d[1] + ad * (dy - this.d[1])];
-    const fc = Math.min(35, 0.85 + 0.002 * Math.hypot(this.d[0], this.d[1])), a = alpha(fc, dt);
+    const fc = Math.min(18, 0.38 + 0.0007 * Math.hypot(this.d[0], this.d[1])), a = alpha(fc, dt);
     const shadow = [this.y[0] + a * (px - this.y[0]), this.y[1] + a * (py - this.y[1])];
-    this.win.push([tSec, px, py]); while (this.win.length > 2 && tSec - this.win[0][0] > 0.14) this.win.shift();
+
+    this.win.push([tSec, px, py]);
+    while (this.win.length > 2 && tSec - this.win[0][0] > 0.22) this.win.shift();
+
     if (this.state === "locked" && this.lockCenter) {
       const dist = Math.hypot(px - this.lockCenter[0], py - this.lockCenter[1]);
-      if (dist > 34) this.outStreak++; else this.outStreak = 0;
-      const mx = this.win.reduce((s, w) => s + w[1], 0) / this.win.length, my = this.win.reduce((s, w) => s + w[2], 0) / this.win.length;
-      if (this.outStreak >= 2 || Math.hypot(mx - this.lockCenter[0], my - this.lockCenter[1]) > 26) { this.state = "fixation"; this.lockCenter = null; this.outStreak = 0; this.y = shadow; }
-      else this.y = this.lockCenter;
+      if (dist > this.unlockRadius) this.outStreak++; else this.outStreak = 0;
+      const mx = median(this.win.map(w => w[1])), my = median(this.win.map(w => w[2]));
+      if (this.outStreak >= 3 || Math.hypot(mx - this.lockCenter[0], my - this.lockCenter[1]) > this.lockRadius * 1.15) {
+        this.state = "fixation"; this.lockCenter = null; this.outStreak = 0; this.y = shadow;
+      } else {
+        // Gentle micro-creep toward median keeps lock centered without jitter
+        this.lockCenter = [this.lockCenter[0] + 0.05 * (mx - this.lockCenter[0]), this.lockCenter[1] + 0.05 * (my - this.lockCenter[1])];
+        this.y = this.lockCenter;
+      }
     } else {
       this.y = shadow;
-      const span = this.win.length >= 4 ? tSec - this.win[0][0] : 0;
-      if (span >= 0.11) {
+      const span = this.win.length >= 5 ? tSec - this.win[0][0] : 0;
+      if (span >= 0.14) {
         const mx = median(this.win.map(w => w[1])), my = median(this.win.map(w => w[2]));
-        if (Math.max(...this.win.map(w => Math.hypot(w[1] - mx, w[2] - my))) < 26) { this.state = "locked"; this.lockCenter = [mx, my]; this.y = this.lockCenter; }
+        const madR = median(this.win.map(w => Math.hypot(w[1] - mx, w[2] - my)));
+        if (madR < this.lockRadius) { this.state = "locked"; this.lockCenter = [mx, my]; this.y = this.lockCenter; }
       }
     }
     this.prev = [px, py]; this.lastT = tSec;
@@ -621,7 +657,7 @@ function finish() {
     (weak?'Weak eye signal. Move closer, improve lighting and retry (C).':poor?'High error. Keep head still for blue dots; retry (C).':littleMotion?'Limited pose coverage · C to repeat':'D for residuals');
   drawMap();if(poor) showPanel(true);
   if(weak) { sState.textContent='retry';return; }
-  model=report.axes;if($('btnMeasure'))$('btnMeasure').disabled=false;spawnTargets();
+  model=report.axes;filter.setNoiseScale(report.rmsePx);if($('btnMeasure'))$('btnMeasure').disabled=false;spawnTargets();
 }
 function collect(f,now,reason) {
   const elapsed=now-since;
@@ -781,16 +817,35 @@ function loop(){
   const xy=applyS1(predict(model,f),f);r.raw=xy;
   const bound=([x,y])=>[clamp(x,0,innerWidth-1),clamp(y,0,innerHeight-1)];
   raw.hidden=!$('dual').checked;place(raw,bound(xy));
-  // Median-of-three before velocity tests: a single noisy camera sample must not
-  // bypass smoothing as a saccade. Diagnostics keep the original unclipped pair.
-  history3.push(xy);if(history3.length>3)history3.shift();
-  const [x,y]=bound([0,1].map(i=>median(history3.map(v=>v[i]))));
+  // 5-frame trimmed mean before velocity tests: strips single-frame MediaPipe iris spikes cleanly
+  history3.push(xy);if(history3.length>5)history3.shift();
+  const trimMean=arr=>{if(arr.length<4)return median(arr);const s=Float64Array.from(arr).sort();let sum=0;for(let k=1;k<s.length-1;k++)sum+=s[k];return sum/(s.length-2);};
+  const [x,y]=bound([0,1].map(i=>trimMean(history3.map(v=>v[i]))));
   const out=filter.update(x,y,now/1000,f.yaw,f.pitch);
-  lastPtr=r.filtered=bound([out.x,out.y]);r.state=out.state;
+  let fx=out.x, fy=out.y, hoveredEl=null;
+  // Vision-Pro-style soft magnetic snap on clickable targets (only when Magnet is checked and not in clutch fine-aim)
+  if($('magnet')?.checked && out.state!=='clutch' && targets.length) {
+    let bestD=Infinity, bestEl=null, bestC=null, bestHalo=0;
+    for(const el of targets){
+      const b=el.getBoundingClientRect();
+      const cx=b.left+b.width/2, cy=b.top+b.height/2;
+      const halo=Math.max(b.width*0.9, b.width/2 + 44);
+      const d=Math.hypot(fx-cx, fy-cy);
+      if(d<halo && d<bestD){bestD=d;bestEl=el;bestC=[cx,cy];bestHalo=halo;}
+    }
+    if(bestEl){
+      const pull=clamp(1 - bestD/bestHalo, 0, 1);
+      const snap=pull > 0.35 ? 0.82 : pull * 1.4;
+      fx = fx + snap * (bestC[0] - fx);
+      fy = fy + snap * (bestC[1] - fy);
+      hoveredEl = bestEl;
+    }
+  }
+  lastPtr=r.filtered=bound([fx,fy]);r.state=out.state;
   reticle.style.display='block';place(reticle,lastPtr);
-  reticle.classList.toggle('locked',out.state==='locked');reticle.classList.toggle('clutch',out.state==='clutch');
-  sState.textContent=out.state;
-  targets.forEach(el=>{const b=el.getBoundingClientRect();el.classList.toggle('hovered',Math.hypot(out.x-b.left-b.width/2,out.y-b.top-b.height/2)<=b.width/2);});
+  reticle.classList.toggle('locked',out.state==='locked' || !!hoveredEl);reticle.classList.toggle('clutch',out.state==='clutch');
+  sState.textContent=hoveredEl ? out.state + ' · magnet' : out.state;
+  targets.forEach(el=>{const b=el.getBoundingClientRect();el.classList.toggle('hovered',el===hoveredEl || Math.hypot(fx-b.left-b.width/2,fy-b.top-b.height/2)<=b.width/2+6);});
   diagnose(res,f,'',r);
 }
 // --- S0 Physical Scale Ruler wiring ---
@@ -865,7 +920,7 @@ export default {
         url: "https://gaze.customer0.dev/",
         spore: "https://spore.customer0.dev/acoyfellow/astra-gaze",
         github: "https://github.com/acoyfellow/astra-gaze",
-        version: "0.5.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
+        version: "0.5.1", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
       }, null, 2), { headers: { ...cors, "content-type": "application/json; charset=utf-8" } });
     }
 
@@ -898,13 +953,13 @@ export default {
       const body = await request.json().catch(() => ({}));
       const id = body.id ?? null;
       if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.5.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.5.1" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/list") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "gaze_status", description: "Return astra-gaze live status and 32-seed benchmark gate metrics", inputSchema: { type: "object", properties: {} } }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/call") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.5.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.5.1", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }), { headers: { ...cors, "content-type": "application/json" } });
     }
