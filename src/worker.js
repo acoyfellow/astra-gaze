@@ -1,6 +1,6 @@
 // astra-gaze Cloudflare Worker — https://gaze.customer0.dev/
 // Zero-container edge app: 100% local in-browser MediaPipe FaceLandmarker +
-// 3D IPD depth / height-compensated Ridge calibration + I-VT / One-Euro / Fixation Lock / Clutch fine-aim.
+// v3: robust binocular ray calibration, grouped validation and local telemetry.
 
 const BENCH = {
   schema: "astra-gaze.bench.v1",
@@ -17,7 +17,7 @@ const BENCH = {
 };
 
 const LLMS_TXT = `# astra-gaze
-> Zero-hardware webcam eye pointer with 3D metric IPD depth, head-height compensation, I-VT saccade bypass, One-Euro angular filter, fixation lock, unilateral wink click, and 1-px clutch fine-aim.
+> v3 local webcam pointer. Automatic 13-anchor calibration and center head sweep, robust eye rays and leave-one-location-out validation. Distance, height and angles are approximate. No camera upload.
 
 - Live app: https://gaze.customer0.dev/
 - Canonical Spore: https://spore.customer0.dev/acoyfellow/astra-gaze
@@ -26,7 +26,7 @@ const LLMS_TXT = `# astra-gaze
 - MCP: https://gaze.customer0.dev/mcp
 - Domain entry: https://spore.customer0.dev/acoyfellow/astra-gaze/src/domain/index.js
 
-## Verified 32-seed forward simulator gate (proof/gate.sh)
+## Separate domain simulator, NOT webcam or browser accuracy (proof/gate.sh)
 - maxSeedDegRmse: 0.1612 deg (< 0.5 deg)
 - maxSeedPxRmse: 6.38 px (< 15 px)
 - maxSeedP95JitterPx: 2.75 px (< 3.0 px)
@@ -36,7 +36,7 @@ const LLMS_TXT = `# astra-gaze
 - computeP99Ms: 0.0046 ms (< 1.0 ms)
 `;
 
-const PAGE = `<!doctype html>
+const PAGE = String.raw`<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
@@ -126,12 +126,24 @@ const PAGE = `<!doctype html>
     background: rgba(18,18,20,0.88); border: 1px solid var(--line); border-radius: 4px; padding: 8px 12px;
   }
   #helpBar b { color: var(--dim); font-weight: 500; }
+  #camWrap {width:min(350px,44vw);height:auto;background:#101114;font:11px/1.5 var(--mono);max-height:75vh;overflow:auto}
+  #view {position:relative} #cam {display:block;height:auto;object-fit:contain} #mesh {position:absolute;inset:0;width:100%;height:100%;transform:scaleX(-1)}
+  #tele {white-space:pre-wrap;margin:6px 10px;color:#d5d5db} #map {width:100%;display:block;background:#0b0c0e}
+  #raw {position:fixed;z-index:45;pointer-events:none;background:#ffbe63;width:10px;height:10px;border-radius:50%;transform:translate(-50%,-50%);opacity:.55}
+  #quality {position:fixed;left:14px;bottom:72px;z-index:26;background:#101114f2;max-width:min(490px,48vw);padding:10px 12px;font:12px/1.5 var(--mono);border-left:3px solid currentColor;pointer-events:none}
+  #map[hidden]{display:none}
+  /* Keep the playing video in layout for WebKit video callbacks. */
+  #camWrap[hidden],body.calibrating #camWrap {display:block;visibility:visible;width:4px;height:4px;overflow:hidden;opacity:.01;pointer-events:none;right:0;bottom:0}
+  #calPrompt {min-width:min(480px,90vw);pointer-events:none} body.calibrating #hud,body.calibrating #helpBar {visibility:hidden}
+  #welcome {max-height:70vh;overflow:auto} input[type=number]{width:65px;color:inherit;border:1px solid #38383d;background:#19191b;padding:5px}
+  #fallback {position:fixed;inset:25%;height:50%;width:50%;z-index:100;user-select:text}
+  @media(max-width:800px){#helpBar{display:none} #hud{top:3px;left:3px;right:3px;padding:6px} .hud-left,.hud-right{gap:5px} #quality{bottom:4px} #camWrap{right:4px;bottom:4px}}
 </style>
 </head>
 <body>
   <div id="hud">
     <div class="hud-left">
-      <span class="brand">gaze.customer0.dev</span>
+      <span class="brand">astra-gaze / 03</span>
       <span class="stat">fps<b id="sFps">—</b></span>
       <span class="stat">infer<b id="sInfer">—</b></span>
       <span class="stat">dist<b id="sDist" class="field">—</b></span>
@@ -141,28 +153,31 @@ const PAGE = `<!doctype html>
     </div>
     <div class="hud-right">
       <button id="btnStart" class="primary">Start camera</button>
-      <button id="btnCal" disabled>Calibrate (9-pt + lean)</button>
+      <button id="btnCal" disabled>Calibrate</button>
+      <button id="debug" aria-pressed="false">Diagnostics</button>
+      <label><input type="checkbox" id="dual" checked> Raw</label>
+      <button id="copy">Copy diagnostics JSON</button>
       <button id="btnReset" disabled>Reset hits</button>
     </div>
   </div>
   <div id="arena">
     <div id="welcome">
-      <h1>Live Eye Pointer · 3D Lean &amp; Height Compensated</h1>
-      <p>100% local in-browser MediaPipe 478-landmark + iris tracking with metric IPD depth, 3D head-height compensation, I-VT saccade bypass, One-Euro filter, and fixation lock.</p>
-      <ul>
-        <li><b>Step 1 (9 dots):</b> Stare at each blue dot and press <code>Space</code> (or tap).</li>
-        <li><b>Step 2 (2-sec lean/height sweep):</b> Keep staring at the <b>center dot</b> while leaning in, back, up, and down — teaches the solver your exact 3D camera-to-screen geometry.</li>
-        <li><b>Click:</b> Press <code>Space</code> or deliberate <b>left/right wink</b> (normal blinks never click).</li>
-        <li><b>1-px Fine Aim:</b> Hold <code>Shift</code> to freeze gaze and steer with micro head movement or arrow keys.</li>
-      </ul>
+      <h1>Calibrate your webcam pointer</h1>
+      <p>Maximize the window, light your face evenly and sit about 50–65 cm away. Keep your head still and follow 13 dots with your eyes. Each advances automatically after a steady hold. At the amber dot, keep looking at center and gently nod, lean forward and return (~13 seconds total).</p>
+      <p>For estimated degrees and eye position, enter the lit width of the whole display, not the browser window. Assumes a centered webcam above the display, typical face size and lens.</p>
+      <p><label>Display width <input id="widthCm" type="number" min="15" max="150" step="0.1" value="30.2"> cm</label></p>
+      <p>Amber is raw; blue is filtered. Space or a deliberate wink hits a target. Hold Shift and use the arrow keys for fine aim. D toggles diagnostics. Camera frames stay in this tab; Copy exports derived numbers only.</p>
       <button id="btnStart2" class="primary">Start camera now</button>
     </div>
   </div>
   <div id="calDot"></div>
-  <div id="calPrompt">Look at the blue dot, then press SPACE or click/tap (1 / 9)</div>
+  <div id="calPrompt"></div><div id="raw" hidden></div><div id="quality" role="status" hidden></div>
+  <textarea id="fallback" aria-label="Copy manually then press Escape" readonly hidden></textarea>
   <div id="reticle"></div>
   <div id="helpBar"><b>SPACE</b> or <b>wink</b> = click &middot; <b>HOLD SHIFT</b> = fine-aim clutch &middot; <b>C</b> = recalibrate &middot; <b>ESC</b> = pause</div>
-  <div id="camWrap"><video id="cam" playsinline muted></video><div id="camLabel">local · 0 B uploaded</div></div>
+  <div id="camWrap" hidden><div id="view"><video id="cam" playsinline muted></video><canvas id="mesh"></canvas></div>
+    <pre id="tele">Waiting for camera</pre><canvas id="map" width="640" height="244" hidden></canvas>
+  </div>
 <script type="module">
 import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs";
 
@@ -179,18 +194,6 @@ function solveLinear(A, b) {
   }
   return M.map(r => r[n]);
 }
-function fitWeightedRidge(X, y, w, lambda = 0.04) {
-  const m = X.length, p = X[0].length, A = Array.from({ length: p }, () => new Array(p).fill(0)), b = new Array(p).fill(0);
-  for (let i = 0; i < m; i++) {
-    const wi = w ? w[i] : 1;
-    for (let r = 0; r < p; r++) {
-      b[r] += wi * X[i][r] * y[i];
-      for (let c = r; c < p; c++) A[r][c] += wi * X[i][r] * X[i][c];
-    }
-  }
-  for (let r = 0; r < p; r++) { for (let c = 0; c < r; c++) A[r][c] = A[c][r]; if (r > 0) A[r][r] += lambda; }
-  return solveLinear(A, b) || new Array(p).fill(0);
-}
 function median(arr) { const s = Float64Array.from(arr).sort(); const m = s.length >> 1; return s.length % 2 ? s[m] : 0.5 * (s[m - 1] + s[m]); }
 function alpha(f, dt) { const tau = 1 / (2 * Math.PI * f); return 1 / (1 + tau / Math.max(1e-4, dt)); }
 
@@ -198,21 +201,21 @@ class LiveGazeFilter {
   constructor() { this.y = null; this.prev = null; this.d = [0, 0]; this.lastT = null; this.state = "idle"; this.lockCenter = null; this.win = []; this.outStreak = 0; this.clutch = false; this.clutchBase = null; this.clutchHead = null; this.fine = null; }
   enterClutch(yaw, pitch) { if (!this.y) return; this.clutch = true; this.clutchBase = [...this.y]; this.fine = [...this.y]; this.clutchHead = [yaw, pitch]; }
   exitClutch() { this.clutch = false; this.clutchBase = null; this.fine = null; }
-  nudge(dx, dy) { if (this.fine) { this.fine[0] += dx; this.fine[1] += dy; } }
+  nudge(dx, dy) { if (this.fine) { this.clutchBase[0] += dx; this.clutchBase[1] += dy; } }
   update(px, py, tSec, headYaw, headPitch) {
     if (this.clutch && this.clutchBase) {
       const dyaw = headYaw - this.clutchHead[0], dpitch = headPitch - this.clutchHead[1];
       const ey = Math.abs(dyaw) > 0.08 ? dyaw - Math.sign(dyaw) * 0.08 : 0;
       const ep = Math.abs(dpitch) > 0.08 ? dpitch - Math.sign(dpitch) * 0.08 : 0;
-      this.fine = [Math.max(0, Math.min(innerWidth, this.clutchBase[0] - ey * 22)), Math.max(0, Math.min(innerHeight, this.clutchBase[1] + ep * 22))];
+      this.fine = [Math.max(0, Math.min(innerWidth, this.clutchBase[0] + ey * 22)), Math.max(0, Math.min(innerHeight, this.clutchBase[1] + ep * 22))];
       return { x: this.fine[0], y: this.fine[1], state: "clutch" };
     }
     if (!this.y) { this.y = [px, py]; this.prev = [px, py]; this.lastT = tSec; this.state = "fixation"; return { x: px, y: py, state: "fixation" }; }
     const dt = Math.max(1e-3, tSec - this.lastT), disp = Math.hypot(px - this.prev[0], py - this.prev[1]), speed = disp / dt;
-    if (speed > 2400 && disp > 35) { this.y = [px, py]; this.prev = [px, py]; this.d = [0, 0]; this.lastT = tSec; this.lockCenter = null; this.win = [[tSec, px, py]]; this.state = "saccade"; return { x: px, y: py, state: "saccade" }; }
+    if (speed > 3000 && disp > 110) { this.y = [px, py]; this.prev = [px, py]; this.d = [0, 0]; this.lastT = tSec; this.lockCenter = null; this.win = [[tSec, px, py]]; this.state = "saccade"; return { x: px, y: py, state: "saccade" }; }
     const ad = alpha(5.0, dt), dx = (px - this.prev[0]) / dt, dy = (py - this.prev[1]) / dt;
     this.d = [this.d[0] + ad * (dx - this.d[0]), this.d[1] + ad * (dy - this.d[1])];
-    const fc = Math.min(35, 0.9 + 0.012 * Math.hypot(this.d[0], this.d[1])), a = alpha(fc, dt);
+    const fc = Math.min(35, 0.85 + 0.002 * Math.hypot(this.d[0], this.d[1])), a = alpha(fc, dt);
     const shadow = [this.y[0] + a * (px - this.y[0]), this.y[1] + a * (py - this.y[1])];
     this.win.push([tSec, px, py]); while (this.win.length > 2 && tSec - this.win[0][0] > 0.14) this.win.shift();
     if (this.state === "locked" && this.lockCenter) {
@@ -223,7 +226,7 @@ class LiveGazeFilter {
       else this.y = this.lockCenter;
     } else {
       this.y = shadow;
-      const span = this.win.length >= 5 ? tSec - this.win[0][0] : 0;
+      const span = this.win.length >= 4 ? tSec - this.win[0][0] : 0;
       if (span >= 0.11) {
         const mx = median(this.win.map(w => w[1])), my = median(this.win.map(w => w[2]));
         if (Math.max(...this.win.map(w => Math.hypot(w[1] - mx, w[2] - my))) < 26) { this.state = "locked"; this.lockCenter = [mx, my]; this.y = this.lockCenter; }
@@ -246,52 +249,129 @@ class WinkClick {
   }
 }
 
-function extractFeatures(res, baseHeightCm) {
-  const lm = res.faceLandmarks?.[0];
-  if (!lm || lm.length < 478) return null;
-  const lSpanX = Math.max(1e-4, Math.hypot(lm[133].x - lm[33].x, lm[133].y - lm[33].y));
-  const rSpanX = Math.max(1e-4, Math.hypot(lm[263].x - lm[362].x, lm[263].y - lm[362].y));
-  const lMidX = 0.5 * (lm[33].x + lm[133].x), lMidY = 0.5 * (lm[33].y + lm[133].y);
-  const rMidX = 0.5 * (lm[362].x + lm[263].x), rMidY = 0.5 * (lm[362].y + lm[263].y);
-  const lx = (lm[468].x - lMidX) / lSpanX, ly = (lm[468].y - lMidY) / lSpanX;
-  const rx = (lm[473].x - rMidX) / rSpanX, ry = (lm[473].y - rMidY) / rSpanX;
-  const ix = 0.5 * (lx + rx), iy = 0.5 * (ly + ry);
-
-  const ipdNorm = Math.max(0.02, Math.hypot(lm[473].x - lm[468].x, (lm[473].y - lm[468].y) * 0.5625));
-  const zCm = Math.max(22, Math.min(130, (0.87 * 6.3) / ipdNorm));
-  const zNorm = zCm / 60.0;
-  const eyeMidImgX = 0.5 * (lm[468].x + lm[473].x) - 0.5;
-  const eyeMidImgY = 0.5 * (lm[468].y + lm[473].y) - 0.5;
-  const eyeXCm = (eyeMidImgX / 0.87) * zCm;
-  const eyeYCm = -(eyeMidImgY * 0.5625 / 0.87) * zCm;
-
-  let yaw = 0, pitch = 0, roll = 0;
-  const mat = res.facialTransformationMatrixes?.[0]?.data;
-  if (mat && mat.length === 16) {
-    yaw = Math.atan2(-mat[2], Math.hypot(mat[0], mat[1])) * 180 / Math.PI;
-    pitch = Math.atan2(mat[6], mat[10]) * 180 / Math.PI;
-    roll = Math.atan2(mat[1], mat[0]) * 180 / Math.PI;
+const rad=180/Math.PI, clamp=(x,a,b)=>Math.max(a,Math.min(b,x));
+const avg=(rows,k)=>median(rows.map(f=>f[k]));
+const mad=(rows,k,m=avg(rows,k))=>1.4826*median(rows.map(f=>Math.abs(f[k]-m)));
+const range=(rows,k)=>Math.max(...rows.map(f=>f[k]))-Math.min(...rows.map(f=>f[k]));
+const dot=(a,b)=>a.reduce((sum,x,i)=>sum+x*b[i],0);
+const local=(f,x,y)=>[f.c*x-f.s*y,f.s*x+f.c*y];
+// Image +x right, +y down. Screen +x mirrored, +y down. Undo roll before fitting.
+function extract(res,w,h) {
+  const lm=res.faceLandmarks?.[0], m=res.facialTransformationMatrixes?.[0]?.data;
+  if (!lm || lm.length<478 || m?.length!==16) return null;
+  const X=i=>w*lm[i].x, Y=i=>h*lm[i].y;
+  const dx=X(263)-X(33),dy=Y(263)-Y(33),span=Math.hypot(dx,dy);
+  if (span<45) return null;
+  const c=dx/span,s=dy/span;
+  // MediaPipe column-major canonical +Z points out of face, Y up. Use the
+  // normal directly, not independent Euler rotations composed in guessed order.
+  const norm=Math.hypot(m[8],m[9],m[10]), nz=m[10]/norm;
+  const [hx,hy]=local({c,s},-m[8]/norm,-m[9]/norm);
+  const yaw=rad*Math.atan2(hx,nz),pitch=rad*Math.atan2(hy,Math.hypot(hx,nz));
+  // Outer canthi do not move with gaze like pupil separation does. These are
+  // anthropometric and camera priors, NOT measured intrinsics or true metric IPD.
+  const focal=geometry.focalRatio*w, z=geometry.canthiCm*focal*Math.cos(yaw/rad)/span;
+  const ex=(w/2-(X(33)+X(133)+X(362)+X(263))/4)*z/focal;
+  const ey=((Y(33)+Y(133)+Y(362)+Y(263))/4-h/2)*z/focal;
+  function eye(a,b,i,top,bottom) {
+    const width=Math.hypot(X(a)-X(b),Y(a)-Y(b));
+    const [u,v]=local({c,s},(X(a)+X(b))/2-X(i),Y(i)-(Y(a)+Y(b))/2);
+    const len=(j,k)=>Math.hypot(X(j)-X(k),Y(j)-Y(k));
+    return {width,u,v,open:len(top,bottom)/width,sx:len(i+1,i+3),sy:len(i+2,i+4)};
   }
-  const yawN = yaw / 20, pitchN = pitch / 15, rollN = roll / 15;
-  const xN = eyeXCm / 20, yN = eyeYCm / 20;
-  const vec = [1, ix, iy, ix*ix, iy*iy, ix*iy, yawN, pitchN, rollN, xN, yN, zNorm - 1, zNorm*ix, zNorm*iy, zNorm*yawN, zNorm*pitchN];
-
-  const bs = res.faceBlendshapes?.[0]?.categories || [];
-  const getBs = (n) => bs.find(c => c.categoryName === n)?.score ?? 0;
-  return { vec, yaw, pitch, zCm, eyeYCm, deltaHeightCm: baseHeightCm != null ? eyeYCm - baseHeightCm : 0, lBlink: getBs("eyeBlinkLeft"), rBlink: getBs("eyeBlinkRight") };
+  const R=eye(33,133,468,159,145),L=eye(362,263,473,386,374);
+  const width=(L.width+R.width)/2, scale=Math.cos(yaw/rad)/width;
+  const bs=res.faceBlendshapes?.[0]?.categories || [];
+  const blink=side=>bs.find(x=>x.categoryName==='eyeBlink'+side)?.score??0;
+  const f={c,s,hx,hy,yaw,pitch,roll:-rad*Math.atan2(s,c),z,ex,ey,width,
+    u:(L.u+R.u)*scale/2,v:(L.v+R.v)*scale/2,du:(L.u-R.u)*scale,dv:(L.v-R.v)*scale,
+    irisX:(L.sx+R.sx)/2,irisY:(L.sy+R.sy)/2,aperture:Math.min(R.open,L.open),
+    lBlink:blink('Left'),rBlink:blink('Right')};
+  return Object.values(f).every(Number.isFinite)?f:null;
+}
+function reject(f) {
+  if(!f) return 'no face / pose';
+  if(Math.max(f.lBlink,f.rBlink)>.36 || f.aperture<.105) return 'blink';
+  if(f.width<22 || Math.min(f.irisX,f.irisY)<5 || f.z>105) return 'move closer';
+  if(f.z<25) return 'move back';
+  if(Math.abs(f.yaw)>32 || Math.abs(f.pitch)>32 || Math.abs(f.roll)>23) return 'face forward';
+  if(Math.abs(f.u)>.32 || Math.abs(f.v)>.28 || Math.abs(f.du)>.32 || Math.abs(f.dv)>.16) return 'check eyes';
+  return '';
+}
+function center(rows) {
+  const f=Object.fromEntries(Object.keys(rows[0]).map(k=>[k,avg(rows,k)]));
+  const n=Math.hypot(f.c,f.s); f.c/=n; f.s/=n; return f;
+}
+// Target in CSS px -> unit vector to screen at Z=0. Eye origin is in cm,
+// with camera at (0,0,0); estimate viewport position for a maximized browser.
+function ray(f,[x,y]) {
+  const {ox,oy,cm}=geometry, a=(x-ox)*cm-f.ex,b=(y-oy)*cm-f.ey;
+  const d=Math.hypot(a,b,f.z); return [a/d,b/d,f.z/d];
+}
+function angular(f,a,b) { return rad*Math.acos(clamp(dot(ray(f,a),ray(f,b)),-1,1)); }
+// Per axis: iris displacement ≈ (eye radius * gaze − canthus depth * face normal) / eye width.
+// Fit only offset, gain and head gain. Standardize around fixed physical scales, not
+// tiny measured variances. Priors on slopes keep near-stationary fits identifiable.
+function fitAxis(rows,k,h,axis) {
+  const u0=avg(rows.map(r=>r.f),k), h0=avg(rows.map(r=>r.f),h);
+  const X=rows.map(({f})=>[1,(f[k]-u0)/.05,(f[h]-h0)/.1]);
+  const Y=rows.map(({f,target})=>local(f,...ray(f,target))[axis]);
+  let b=[0,.12,.055],A;
+  for(let pass=0;pass<5;pass++) {
+    const e=X.map((x,i)=>Math.abs(dot(x,b)-Y[i]));
+    const delta=Math.max(.018,1.8*median(e));
+    // Huber IRLS. One vote per fixation, capped total weight for the moving center.
+    const w=e.map((r,i)=>rows[i].weight*(pass?Math.min(1,delta/Math.max(1e-8,r)):1));
+    const sum=fn=>w.reduce((a,v,i)=>a+v*fn(i),0);
+    const prior=[0,.22,1.5], ids=[0,1,2];
+    A=ids.map(j=>ids.map(l=>sum(i=>X[i][j]*X[i][l])+(j===l?prior[j]:0)));
+    const rhs=ids.map(j=>sum(i=>X[i][j]*Y[i])+prior[j]*[0,.12,.055][j]);
+    b=solveLinear(A,rhs);
+    b[1]=clamp(b[1],.025,.40); b[2]=clamp(b[2],-.02,.14);
+    b[0]=sum(i=>Y[i]-b[1]*X[i][1]-b[2]*X[i][2])/A[0][0];
+  }
+  const inv=A.map((_,i)=>solveLinear(A,A.map((_,j)=>+(i===j))));
+  const inf=M=>Math.max(...M.map(row=>row.reduce((s,x)=>s+Math.abs(x),0)));
+  return {k,h,u0,h0,b,gramConditionInf:inf(A)*inf(inv)};
+}
+function fit(rows){return [fitAxis(rows,'u','hx',0),fitAxis(rows,'v','hy',1)];}
+function predict(model,f) {
+  const [u,v]=model.map(({k,h,u0,h0,b})=>dot(b,[1,(f[k]-u0)/.05,(f[h]-h0)/.1]));
+  // Rotate into the mirrored screen frame; intersect forward unit ray with Z=0.
+  const dz=Math.sqrt(Math.max(.2,1-u*u-v*v)),t=f.z/dz;
+  return [geometry.ox+(f.ex+t*(f.c*u+f.s*v))/geometry.cm,
+          geometry.oy+(f.ey+t*(-f.s*u+f.c*v))/geometry.cm];
+}
+function validate(anchors,sweep) {
+  const rows=anchors.concat(sweep.map(r=>({...r,weight:2/sweep.length})));
+  const residuals=anchors.map(({f,target,id})=>{
+    // Recompute centering, robust weights AND coefficients without this location.
+    // The moving sweep has id=0, so the center fold never sees center samples.
+    const held=fit(rows.filter(r=>r.id!==id)), predicted=predict(held,f);
+    const [dx,dy]=predicted.map((p,i)=>p-target[i]);
+    return {id,target,predicted,dx,dy,px:Math.hypot(dx,dy),deg:angular(f,target,predicted)};
+  });
+  const rms=k=>Math.sqrt(residuals.reduce((s,r)=>s+r[k]**2,0)/residuals.length);
+  const fs=anchors.map(r=>r.f), all=rows.map(r=>r.f), width=avg(fs,'width');
+  const spans=['u','v'].map(k=>range(fs,k)*width), noise=['nu','nv'].map(k=>avg(anchors,k)*width);
+  const axes=fit(rows),condition=Math.max(...axes.map(a=>a.gramConditionInf));
+  const rmsePx=rms('px'),rmseDeg=rms('deg');
+  const weak=spans.some((s,i)=>s<Math.max(.65,noise[i]*2.8));
+  const poor=weak || rmsePx>.18*Math.min(geometry.w,geometry.h) || rmseDeg>4 || axes.some(a=>a.b[1]===.025 || a.b[1]===.40);
+  return {method:'leave one location out / fixation medians / unclipped CSS px / estimated angle',
+    rmsePx,rmseDeg,residuals,condition,axes,spans,noise,weak,poor,
+    coverage:Object.fromEntries(['z','ex','ey','yaw','pitch','roll'].map(k=>[k,[Math.min(...all.map(f=>f[k])),Math.max(...all.map(f=>f[k]))]])),
+    baseline:center(fs),anchors,sweep};
 }
 
 const $ = (id) => document.getElementById(id);
 const cam = $("cam"), reticle = $("reticle"), calDot = $("calDot"), calPrompt = $("calPrompt");
 const sFps = $("sFps"), sInfer = $("sInfer"), sDist = $("sDist"), sHeight = $("sHeight"), sState = $("sState"), sHits = $("sHits");
 const btnStart = $("btnStart"), btnStart2 = $("btnStart2"), btnCal = $("btnCal"), btnReset = $("btnReset");
-let landmarker = null, running = false, paused = false, modelX = null, modelY = null, baseHeightCm = null;
-const filter = new LiveGazeFilter(), wink = new WinkClick();
-let lastFeat = null, lastPtr = [innerWidth/2, innerHeight/2], hits = 0, targets = [];
-const CAL_PTS = [[0.10,0.12],[0.50,0.12],[0.90,0.12],[0.10,0.50],[0.50,0.50],[0.90,0.50],[0.10,0.88],[0.50,0.88],[0.90,0.88]];
-let calPhase = "idle", calIdx = 0, calBuf = [], calDataF = [], calDataX = [], calDataY = [], calDataW = [], calCollecting = false, leanSamples = 0;
-const LEAN_TARGET_SAMPLES = 55;
-
+let landmarker, running=false, paused=false, model=null, report=null, lastFeat=null, lastPtr=null;
+let hits=0, targets=[], filter=new LiveGazeFilter(), wink=new WinkClick(), history3=[], frames=[], lastGood=-Infinity;
+let geometry, stage='idle', index=0, since=0, samples=[], anchors=[], sweep=[], blockedUntil=0, lostCount=0;
+const pts=[[.5,.5],[.27,.29],[.08,.10],[.50,.10],[.92,.10],[.73,.29],[.92,.50],[.92,.90],[.73,.71],[.50,.90],[.08,.90],[.27,.71],[.08,.50]];
 function spawnTargets() {
   document.querySelectorAll(".target").forEach(e => e.remove()); targets = [];
   [[0.20,0.28,72],[0.50,0.26,60],[0.80,0.28,52],[0.24,0.68,44],[0.52,0.64,36],[0.76,0.68,28]].forEach(([nx,ny,sz]) => {
@@ -302,35 +382,142 @@ function spawnTargets() {
 }
 function triggerHit(el) { hits++; sHits.textContent = String(hits); el.classList.add("hit"); setTimeout(() => el.classList.remove("hit"), 220); }
 function fireClickAt(x, y) { reticle.classList.add("clickFlash"); setTimeout(() => reticle.classList.remove("clickFlash"), 180); const el = document.elementFromPoint(x, y); if (el?.classList.contains("target")) triggerHit(el); }
+const raw=$('raw'), panel=$('camWrap'), quality=$('quality'), mesh=$('mesh'), map=$('map'), widthInput=$('widthCm');
+const fmt=(n,d=1)=>Number.isFinite(n)?n.toFixed(d):'—';
+const cssPoint=([a,b])=>[a*geometry.w,b*geometry.h];
+function place(el,[x,y]) { el.style.left=x+'px';el.style.top=y+'px'; }
+function dropPointer() {
+  raw.hidden=true;reticle.style.display='none'; lastPtr=null; lastGood=-Infinity;
+  filter=new LiveGazeFilter();wink=new WinkClick();history3=[];
+  targets.forEach(el=>el.classList.remove('hovered'));
+}
+function showPanel(show) {
+  panel.hidden=!show; $('debug').setAttribute('aria-pressed',String(show));
+  $('debug').textContent=show?'Hide diagnostics':'Diagnostics';
+}
 function startCalibration() {
-  calPhase = "dots"; calIdx = 0; calDataF = []; calDataX = []; calDataY = []; calDataW = []; calBuf = []; calCollecting = false; leanSamples = 0;
-  $("welcome")?.remove(); document.querySelectorAll(".target").forEach(e => e.style.display = "none");
-  reticle.style.display = "none"; calDot.style.display = "block"; calPrompt.style.display = "block"; positionCalDot();
+  if(!running) return;
+  const displayCm=clamp(+widthInput.value || 30.2,15,150);
+  geometry={w:innerWidth,h:innerHeight,displayCm,screenWidth:screen.width,cm:displayCm/screen.width,
+    ox:innerWidth/2,oy:-Math.max(0,outerHeight-innerHeight),focalRatio:.87,canthiCm:9.2};
+  paused=false;dropPointer(); model=report=null; quality.hidden=map.hidden=true;
+  frames=[];anchors=[];sweep=[];index=0;blockedUntil=0;lostCount=0;
+  $('welcome')?.remove(); targets.forEach(el=>el.remove());targets=[];
+  document.body.classList.add('calibrating'); calDot.style.display=calPrompt.style.display='block';
+  positionPoint();
 }
-function positionCalDot() {
-  const [nx, ny] = CAL_PTS[calIdx]; calDot.style.left = (nx*innerWidth)+"px"; calDot.style.top = (ny*innerHeight)+"px";
-  calDot.style.borderColor = "#38bdf8";
-  calPrompt.textContent = "Step 1/2 · Stare at the blue dot, press SPACE or tap ("+(calIdx+1)+" / "+CAL_PTS.length+")";
+function positionPoint() {
+  since=performance.now();samples=[];stage=index<pts.length?'hold':'sweep';
+  const moving=stage==='sweep';place(calDot,cssPoint(moving?pts[0]:pts[index]));
+  calDot.style.borderColor=moving?'#fbbf24':'#38bdf8';
+  // Keep instructions away from the active dot, including bottom-center.
+  calPrompt.style.bottom=!moving && pts[index][1]>.62?'auto':'5%';
+  calPrompt.style.top=!moving && pts[index][1]>.62?'5%':'auto';
+  promptFor('');
 }
-function triggerCalSample() { if (calPhase !== "dots" || calCollecting) return; calCollecting = true; calBuf = []; calDot.style.borderColor = "#4ade80"; calPrompt.textContent = "Hold steady… sampling ("+(calIdx+1)+" / "+CAL_PTS.length+")"; }
-function startLeanSweep() {
-  calPhase = "lean"; leanSamples = 0;
-  calDot.style.left = (0.5 * innerWidth) + "px"; calDot.style.top = (0.5 * innerHeight) + "px"; calDot.style.borderColor = "#fbbf24";
-  calPrompt.textContent = "Step 2/2 · KEEP STARING at center dot while leaning in, back, up & down… (0%)";
+function promptFor(reason) {
+  if(stage==='idle')return;
+  const label=stage==='sweep'?'Fix center · gently nod, lean in and return':(index+1)+' / 13 · follow the dot with your eyes';
+  calPrompt.textContent=label+' · '+(reason || (stage==='sweep'?'amber':'hold still'))+' · Esc cancels';
 }
-function finishCalibration() {
-  modelX = fitWeightedRidge(calDataF, calDataX, calDataW, 0.04);
-  modelY = fitWeightedRidge(calDataF, calDataY, calDataW, 0.04);
-  calPhase = "idle"; calDot.style.display = "none"; calPrompt.style.display = "none"; reticle.style.display = "block";
-  spawnTargets(); sState.textContent = "calibrated (3D)";
+function exitCalibration(){
+  document.body.classList.remove('calibrating');stage='idle';calDot.style.display=calPrompt.style.display='none';
 }
-function finishCalPoint() {
-  const [nx, ny] = CAL_PTS[calIdx], tx = nx*innerWidth, ty = ny*innerHeight;
-  if (calIdx === 4 && lastFeat) baseHeightCm = lastFeat.eyeYCm;
-  for (const v of calBuf) { calDataF.push(v); calDataX.push(tx); calDataY.push(ty); calDataW.push(1.0); }
-  calCollecting = false; calIdx++;
-  if (calIdx >= CAL_PTS.length) startLeanSweep(); else positionCalDot();
+function finish() {
+  exitCalibration(); report=validate(anchors,sweep);report.rejectedFrames=lostCount;
+  const {rmsePx,rmseDeg,weak,poor,coverage}=report;
+  const littleMotion=coverage.z[1]-coverage.z[0]<2 && coverage.pitch[1]-coverage.pitch[0]<3;
+  quality.hidden=false;quality.style.color=poor?'#fbbf24':'#a6e5ff';
+  quality.textContent='13-point holdout RMSE · '+fmt(rmsePx,0)+' CSS px / ~'+fmt(rmseDeg,2)+'° · '+
+    (weak?'Weak eye signal. Move closer, improve lighting and retry (C).':poor?'High error. Keep head still for blue dots; retry (C).':littleMotion?'Limited pose coverage · C to repeat':'D for residuals');
+  drawMap();if(poor) showPanel(true);
+  if(weak) { sState.textContent='retry';return; }
+  model=report.axes;spawnTargets();
 }
+function collect(f,now,reason) {
+  const elapsed=now-since;
+  if(elapsed>14000){cancel('Not enough stable frames. Face the light and move closer');return;}
+  if(reason){lostCount++;samples=[];promptFor(reason);return;}
+  if(elapsed<(index===0?650:350)) {promptFor('settling');return;}
+  samples.push({f,t:now});
+  if(stage==='sweep') {
+    if(samples.length>=3 && now-samples[0].t>=155) {
+      sweep.push({f:center(samples.map(x=>x.f)),target:cssPoint(pts[0]),id:0});samples=[];
+    }
+    promptFor(Math.min(100,Math.round(100*elapsed/3100))+'%');
+    if(elapsed>=3100 && sweep.length>=4)finish();return;
+  }
+  samples=samples.filter(x=>now-x.t<1100);
+  promptFor(elapsed>2500?'hold steady · use brighter light':'sampling');
+  if(samples.length<5 || now-samples[0].t<300)return;
+  const rows=samples.map(x=>x.f),keys=['u','v','du','dv','yaw','pitch','z'];
+  const bounds=keys.map((k,i)=>[k,avg(rows,k),Math.max(i < 4 ? .012 : 1,3*mad(rows,k))]);
+  const good=rows.filter(r=>bounds.every(([k,m,d])=>Math.abs(r[k]-m)<=d));
+  if(good.length<Math.max(5,.7*rows.length))return;
+  const nu=mad(good,'u'),nv=mad(good,'v');
+  if(nu>.028 || nv>.024 || mad(good,'yaw')>1.6 || mad(good,'pitch')>1.6 || mad(good,'z')>1.7)return;
+  // Reject split windows during a saccade, even when both modes pass MAD.
+  const n=Math.floor(good.length/2);
+  if(['u','v'].some(k=>Math.abs(avg(good.slice(0,n),k)-avg(good.slice(-n),k))>.029))return;
+  calDot.style.borderColor='#4ade80';
+  anchors.push({id:index,target:cssPoint(pts[index]),f:center(good),nu,nv,n:good.length,trimmed:rows.length-good.length,weight:1});
+  index++;positionPoint();
+}
+function drawMap() {
+  map.hidden=false;const g=map.getContext('2d');g.clearRect(0,0,map.width,map.height);
+  g.font='18px monospace';g.fillStyle='#a8abb5';g.fillText('Holdout · target → prediction · CSS px',18,22);
+  const scale=([x,y])=>[20+592*x/geometry.w,34+194*y/geometry.h];
+  for(const r of report.residuals) {
+    const [x,y]=scale(r.target),[a,b]=scale(r.predicted);
+    g.strokeStyle=g.fillStyle=r.deg>3?'#ffaf5f':'#5ad1f8';g.lineWidth=3;
+    g.beginPath();g.moveTo(x,y);g.lineTo(a,b);g.stroke();g.beginPath();g.arc(x,y,6,0,7);g.stroke();
+    g.beginPath();g.arc(a,b,4,0,7);g.fill();g.fillText(fmt(r.px,0),x+10,y+6);
+  }
+}
+function overlay(res,f) {
+  const w=cam.videoWidth,h=cam.videoHeight;
+  if(mesh.width!==w || mesh.height!==h){mesh.width=w;mesh.height=h;}
+  const g=mesh.getContext('2d');g.clearRect(0,0,w,h);if(!f)return;
+  const lm=res.faceLandmarks[0];g.lineWidth=w/430;
+  for(const i of [33,133,362,263,468,473]) {
+    const {x,y}=lm[i];g.fillStyle=i>=468?'#ffdc5d':'#45e1ff';g.beginPath();g.arc(x*w,y*h,w/260,0,7);g.fill();
+    if(i>=468){g.strokeStyle='#ffdc5d';g.beginPath();for(let j=1;j<=4;j++)g.lineTo(lm[i+j].x*w,lm[i+j].y*h);g.closePath();g.stroke();}
+  }
+  const m=res.facialTransformationMatrixes[0].data;
+  for(const [i,color] of [[0,'#ff746b'],[4,'#72ed87'],[8,'#74a8ff']]) {
+    const x=w*lm[1].x,y=h*lm[1].y;g.strokeStyle=color;g.lineWidth=w/260;g.beginPath();g.moveTo(x,y);g.lineTo(x+w*.07*m[i],y-w*.07*m[i+1]);g.stroke();
+  }
+}
+function diagnose(res,f,reason,record) {
+  if(panel.hidden || stage!=='idle') return;
+  overlay(res,f);
+  const lines=[cam.videoWidth+'×'+cam.videoHeight+' local · '+(reason || 'tracking')];
+  if(f){
+    lines.push('Iris Ø X/Y  '+fmt(f.irisX)+' / '+fmt(f.irisY)+' camera px',
+      '|L−R| '+fmt(Math.hypot(f.du,f.dv)*f.width,2)+' px · blink '+fmt(f.lBlink,2)+' / '+fmt(f.rBlink,2),
+      'Yaw/pitch/roll '+[f.yaw,f.pitch,f.roll].map(v=>fmt(v)+'°').join(' / '),
+      'Z ~'+fmt(f.z)+' cm · height ~'+fmt(-f.ey)+' cm');
+  }
+  if(report){
+    lines.push('Travel X/Y '+report.spans.map(n=>fmt(n,2)).join(' / ')+' camera px',
+      'MAD σ X/Y  '+report.noise.map(n=>fmt(n,2)).join(' / ')+' px',
+      'Regularized Gram κ∞ '+fmt(report.condition),
+      'LOO RMSE '+fmt(report.rmsePx,0)+' px / ~'+fmt(report.rmseDeg,2)+'°');
+  }
+  if(record.filtered)lines.push('Raw → filtered Δ '+fmt(Math.hypot(...record.raw.map((x,i)=>x-record.filtered[i])),0)+' CSS px');
+  $('tele').textContent=lines.join('\n');
+}
+$('debug').onclick=()=>showPanel(panel.hidden);
+$('dual').onchange=()=>{raw.hidden=!$('dual').checked || !lastPtr;};
+$('copy').onclick=async()=>{
+  const text=JSON.stringify({schema:'astra-gaze.diagnostics.v3',geometry,camera:[cam.videoWidth,cam.videoHeight],
+    units:'relative ms, camera px, cm, degrees, normalized eye widths (u,v,du,dv), CSS px predictions',
+    calibration:report,frames},(k,v)=>typeof v==='number'?+v.toFixed(5):v);
+  try {await navigator.clipboard.writeText(text);$('copy').textContent='Copied · '+frames.length+' frames';}
+  catch {const box=$('fallback');box.hidden=false;box.value=text;box.focus();box.select();$('copy').textContent='Copy manually · Esc';}
+  setTimeout(()=>$('copy').textContent='Copy diagnostics JSON',2400);
+};
+$('fallback').onblur=()=>$('fallback').hidden=true;
 async function startCamera() {
   btnStart.disabled = true; if (btnStart2) btnStart2.disabled = true; sState.textContent = "loading model…";
   try {
@@ -338,49 +525,90 @@ async function startCamera() {
     cam.srcObject = stream; await cam.play();
     const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm");
     landmarker = await FaceLandmarker.createFromOptions(vision, { baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate: "GPU" }, runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true });
-    running = true; btnCal.disabled = false; btnReset.disabled = false; sState.textContent = "ready"; startCalibration(); loop();
-  } catch (err) { sState.textContent = "error: " + (err?.message || err); btnStart.disabled = false; }
+    btnStart.hidden=true; running = true; btnCal.disabled = false; btnReset.disabled = false; sState.textContent = "ready"; startCalibration(); schedule();
+  } catch (err) { sState.textContent = "error: " + (err?.message || err); cam.srcObject?.getTracks().forEach(t=>t.stop()); btnStart.disabled = btnStart2.disabled = false; }
 }
-let fc = 0, fpsT0 = performance.now(), lastVT = -1;
-function loop() {
-  if (!running) return; requestAnimationFrame(loop);
-  if (paused || cam.readyState < 2 || cam.currentTime === lastVT) return; lastVT = cam.currentTime;
-  const t0 = performance.now(), res = landmarker.detectForVideo(cam, t0);
-  sInfer.textContent = (performance.now() - t0).toFixed(1) + " ms";
-  fc++; if (t0 - fpsT0 >= 500) { sFps.textContent = Math.round(fc * 1000 / (t0 - fpsT0)) + " Hz"; fc = 0; fpsT0 = t0; }
-  const feat = extractFeatures(res, baseHeightCm); if (!feat) { sState.textContent = "no face"; return; } lastFeat = feat;
-  sDist.textContent = Math.round(feat.zCm) + " cm";
-  const dh = feat.deltaHeightCm; sHeight.textContent = (dh >= 0 ? "+" : "") + dh.toFixed(1) + " cm";
-  if (calPhase === "dots") { if (calCollecting) { calBuf.push(feat.vec); if (calBuf.length >= 12) finishCalPoint(); } return; }
-  if (calPhase === "lean") {
-    if (feat.lBlink < 0.35 && feat.rBlink < 0.35) {
-      calDataF.push(feat.vec); calDataX.push(0.5*innerWidth); calDataY.push(0.5*innerHeight); calDataW.push(0.45);
-      leanSamples++;
-      const pct = Math.min(100, Math.round((leanSamples / LEAN_TARGET_SAMPLES) * 100));
-      calPrompt.textContent = "Step 2/2 · KEEP STARING at center dot while leaning in, back, up & down… ("+pct+"%)";
-      if (leanSamples >= LEAN_TARGET_SAMPLES) finishCalibration();
+let fc=0,fpsT0=performance.now(),lastVT=-1;
+function schedule(){
+  if(cam.requestVideoFrameCallback)cam.requestVideoFrameCallback(loop);else requestAnimationFrame(loop);
+}
+function loop(){
+  if(!running)return;schedule();
+  if(paused || cam.readyState<2 || (!cam.requestVideoFrameCallback && cam.currentTime===lastVT))return;
+  lastVT=cam.currentTime;
+  const now=performance.now(),res=landmarker.detectForVideo(cam,now),inferMs=performance.now()-now;
+  sInfer.textContent=fmt(inferMs)+' ms';
+  fc++;if(now-fpsT0>=500){sFps.textContent=fmt(fc*1000/(now-fpsT0),0)+' Hz';fc=0;fpsT0=now;}
+  const f=extract(res,cam.videoWidth,cam.videoHeight);
+  let reason=reject(f);
+  if(reason)blockedUntil=now+100;else if(now<blockedUntil) reason='settling';
+  if(f){
+    sDist.textContent='~'+fmt(f.z)+' cm';sHeight.textContent='~'+fmt((report?.baseline.ey??0)-f.ey)+' cm';
+    if(report && !reason) {
+      const b=report.baseline;
+      if(Math.hypot(f.du-b.du,f.dv-b.dv)>.09) reason='eyes disagree';
+      else if(Object.entries({z:16,ex:10,ey:10,yaw:14,pitch:14,roll:14}).some(([k,pad])=>{
+        const [lo,hi]=report.coverage[k];return f[k]<lo-pad || f[k]>hi+pad;
+      }))reason='outside pose · C to retry';
     }
-    return;
+  }else{sHeight.textContent=sDist.textContent='—';}
+  const r={ms:Math.round(now),inferMs,stage,point:stage==='hold'?index:null,reason,...f};
+  frames.push(r);if(frames.length>180)frames.shift();
+  if(stage!=='idle'){
+    if(document.hidden){since=now;samples=[];return;}
+    collect(f,now,reason);return;
   }
-  if (!modelX || !modelY) return;
-  let rx = 0, ry = 0; for (let i = 0; i < feat.vec.length; i++) { rx += modelX[i]*feat.vec[i]; ry += modelY[i]*feat.vec[i]; }
-  const out = filter.update(rx, ry, t0/1000, feat.yaw, feat.pitch); lastPtr = [out.x, out.y];
-  reticle.style.left = out.x + "px"; reticle.style.top = out.y + "px";
-  reticle.className = out.state === "locked" ? "locked" : out.state === "clutch" ? "clutch" : ""; sState.textContent = out.state;
-  targets.forEach(el => { const r = el.getBoundingClientRect(); el.classList.toggle("hovered", Math.hypot(out.x-(r.left+r.width/2), out.y-(r.top+r.height/2)) <= r.width/2+8); });
-  const cp = wink.update(t0/1000, feat.lBlink, feat.rBlink, lastPtr); if (cp) fireClickAt(cp[0], cp[1]);
+  if(lastPtr && now-lastGood>280 && reason!=='blink' && reason!=='settling' && !wink.eye)dropPointer();
+  if(lastPtr && now-lastGood>740)dropPointer();
+  if(lastPtr && f && (!reason || reason==='blink' || reason==='settling')){
+    const p=wink.update(now/1000,f.lBlink,f.rBlink,lastPtr);if(p)fireClickAt(...p);
+  }else if(reason)wink=new WinkClick();
+  if(reason || !model){
+    raw.hidden=true;history3=[];sState.textContent=reason || 'calibrate (C)';
+    diagnose(res,f,reason,r);return;
+  }
+  lastFeat=f;lastGood=now;
+  const xy=predict(model,f);r.raw=xy;
+  const bound=([x,y])=>[clamp(x,0,innerWidth-1),clamp(y,0,innerHeight-1)];
+  raw.hidden=!$('dual').checked;place(raw,bound(xy));
+  // Median-of-three before velocity tests: a single noisy camera sample must not
+  // bypass smoothing as a saccade. Diagnostics keep the original unclipped pair.
+  history3.push(xy);if(history3.length>3)history3.shift();
+  const [x,y]=bound([0,1].map(i=>median(history3.map(v=>v[i]))));
+  const out=filter.update(x,y,now/1000,f.yaw,f.pitch);
+  lastPtr=r.filtered=bound([out.x,out.y]);r.state=out.state;
+  reticle.style.display='block';place(reticle,lastPtr);
+  reticle.classList.toggle('locked',out.state==='locked');reticle.classList.toggle('clutch',out.state==='clutch');
+  sState.textContent=out.state;
+  targets.forEach(el=>{const b=el.getBoundingClientRect();el.classList.toggle('hovered',Math.hypot(out.x-b.left-b.width/2,out.y-b.top-b.height/2)<=b.width/2);});
+  diagnose(res,f,'',r);
 }
-btnStart.onclick = startCamera; btnStart2.onclick = startCamera; btnCal.onclick = startCalibration;
-btnReset.onclick = () => { hits = 0; sHits.textContent = "0"; };
-window.addEventListener("pointerdown", (e) => { if (calPhase === "dots" && e.target.tagName !== "BUTTON") triggerCalSample(); });
-window.addEventListener("keydown", (e) => {
-  if (e.code === "Space") { e.preventDefault(); if (calPhase === "dots") triggerCalSample(); else if (modelX) fireClickAt(lastPtr[0], lastPtr[1]); }
-  else if (e.key === "Shift" && !e.repeat && lastFeat && calPhase === "idle" && modelX) filter.enterClutch(lastFeat.yaw, lastFeat.pitch);
-  else if (e.key === "c" || e.key === "C") { if (running) startCalibration(); }
-  else if (e.key === "Escape") { paused = !paused; sState.textContent = paused ? "paused" : "active"; }
-  else if (filter.clutch) { if (e.key === "ArrowLeft") filter.nudge(-1,0); if (e.key === "ArrowRight") filter.nudge(1,0); if (e.key === "ArrowUp") filter.nudge(0,-1); if (e.key === "ArrowDown") filter.nudge(0,1); }
+btnStart.onclick=btnStart2.onclick=startCamera;btnCal.onclick=startCalibration;
+btnReset.onclick=()=>{hits=0;sHits.textContent='0';};
+function cancel(message){
+  exitCalibration();dropPointer();model=null;report=null;map.hidden=true;
+  quality.textContent=message+' · press C to calibrate';quality.hidden=false;
+}
+window.addEventListener('resize',()=>{
+  if(running && geometry && (geometry.w!==innerWidth || geometry.h!==innerHeight))cancel('Window changed');
 });
-window.addEventListener("keyup", (e) => { if (e.key === "Shift") filter.exitClutch(); });
+window.addEventListener('keydown',e=>{
+  if(!$('fallback').hidden){if(e.key==='Escape')$('fallback').hidden=true;return;}
+  if(!running || e.metaKey || e.ctrlKey || e.altKey)return;
+  if(e.key==='Escape'){
+    if(stage!=='idle')cancel('Canceled');else{paused=!paused;dropPointer();sState.textContent=paused?'paused':'active';}
+  }else if(e.code==='KeyC' && !e.repeat)startCalibration();
+  else if(e.code==='KeyD' && !e.repeat)showPanel(panel.hidden);
+  else if(e.code==='Space'){
+    e.preventDefault();if(lastPtr && !e.repeat && performance.now()-lastGood<250)fireClickAt(...lastPtr);
+  }else if(e.key==='Shift' && !e.repeat && lastPtr)filter.enterClutch(lastFeat.yaw,lastFeat.pitch);
+  else if(filter.clutch){
+    const d={ArrowLeft:[-1,0],ArrowRight:[1,0],ArrowUp:[0,-1],ArrowDown:[0,1]}[e.key];
+    if(Array.isArray(d)){e.preventDefault();filter.nudge(...d);}
+  }
+});
+window.addEventListener('keyup',e=>{if(e.key==='Shift')filter.exitClutch();});
+window.addEventListener('blur',()=>{dropPointer();if(stage!=='idle')positionPoint();});
 </script>
 </body>
 </html>`;
@@ -398,7 +626,7 @@ export default {
         url: "https://gaze.customer0.dev/",
         spore: "https://spore.customer0.dev/acoyfellow/astra-gaze",
         github: "https://github.com/acoyfellow/astra-gaze",
-        bench: BENCH
+        version: "0.3.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
       }, null, 2), { headers: { ...cors, "content-type": "application/json; charset=utf-8" } });
     }
 
@@ -410,13 +638,13 @@ export default {
       const body = await request.json().catch(() => ({}));
       const id = body.id ?? null;
       if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.2.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.3.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/list") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "gaze_status", description: "Return astra-gaze live status and 32-seed benchmark gate metrics", inputSchema: { type: "object", properties: {} } }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/call") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.3.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }), { headers: { ...cors, "content-type": "application/json" } });
     }
