@@ -6,12 +6,16 @@ import worker from '../src/worker.js';
 const request=(path,init)=>worker.fetch(new Request('https://test.invalid'+path,init));
 const page=await request('/');
 assert.equal(page.headers.get('permissions-policy'),'camera=(self)');
-assert.equal((await (await request('/status.json')).json()).version,'0.4.0');
+assert.equal((await (await request('/status.json')).json()).version,'0.5.0');
 assert.match(await (await request('/llms.txt')).text(),/holdout|leave-one-location/i);
 assert.equal((await (await request('/mcp',{method:'POST',body:JSON.stringify({method:'tools/list',id:1})})).json()).result.tools[0].name,'gaze_status');
+const diagLow = await (await request('/api/diagnose',{method:'POST',body:JSON.stringify({calibration:{residuals:[1],spans:[4,0.8],noise:[0.3,0.4],rmseDeg:1.5}})})).json();
+assert.equal(diagLow.verdict,'LOW_VERTICAL_SNR');
+const diagOk = await (await request('/api/diagnose',{method:'POST',body:JSON.stringify({calibration:{residuals:[1],spans:[6,3.2],noise:[0.2,0.2],rmseDeg:1.2}})})).json();
+assert.equal(diagOk.verdict,'GOOD_LOCK');
 const js=(await page.text()).split('<script type="module">')[1].split('</script>')[0].replace(/^import .*;$/m,'');
 const no=()=>{},classList={add:no,remove:no,toggle:no},g=new Proxy({},{get:()=>no});
-function el(){return {style:{},classList,remove:no,appendChild:no,getContext:()=>g,setAttribute:no,getBoundingClientRect:()=>({left:0,top:0,width:10,height:10})};}
+function el(){return {style:{},checked:true,classList,remove:no,appendChild:no,getContext:()=>g,setAttribute:no,getBoundingClientRect:()=>({left:0,top:0,width:10,height:10})};}
 const document={getElementById:el,body:el(),querySelectorAll:()=>[],createElement:el};
 const c={document,assert,innerWidth:1440,innerHeight:900,outerHeight:980,window:{addEventListener:no,screenX:200,screenY:40},screen:{width:1440,height:900,availLeft:0,availTop:0},performance:{now:()=>c.time},time:0};
 vm.runInNewContext(js+`
@@ -61,5 +65,12 @@ assert.equal(geometry.ox, 1440/2 - 200);
 assert.ok(geometry.oy < -(40 + 80));
 window.screenX = 500; syncWindowOrigin();
 assert.equal(geometry.ox, 1440/2 - 500);
+// Verify S1 Gatekeeper rejects blink and accepts grounded click
+const fClean = { ...synthetic([500, 400], 1), lBlink: 0.05, rBlink: 0.05 };
+const rBlink = s1GateAndAdapt([520, 410], [500, 400], { ...fClean, lBlink: 0.7 }, 'locked');
+assert.equal(rBlink.accepted, false); assert.equal(rBlink.reason, 'blink');
+const rOk = s1GateAndAdapt([520, 410], [500, 400], fClean, 'locked');
+assert.equal(rOk.accepted, true); assert.ok(s1State.bx > 0 && s1State.by > 0);
+assert.equal(classifyDiagnostics(report, null).verdict, 'GOOD_LOCK');
 `,c);
 console.log('PASS served module, HTTP routes, blink, MAD trim, automatic calibration, ray round-trip, LOO isolation and weak signal');

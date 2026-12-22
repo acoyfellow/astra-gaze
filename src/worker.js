@@ -17,7 +17,7 @@ const BENCH = {
 };
 
 const LLMS_TXT = `# astra-gaze
-> v4 local webcam pointer with real window screenX/screenY camera geometry, fullscreen mode, camera-mount presets, progress ring, and grouped LOO validation. Automatic 13-anchor calibration and center head sweep, robust eye rays and leave-one-location-out validation. Distance, height and angles are approximate. No camera upload.
+> v5 local webcam pointer: S0 in-browser physical scale ruler (card/iPhone), 5-dot empirical mm/px/deg accuracy meter, 2-depth parallax lean-drift diagnostic, and S1 grounded online click adapter + /api/diagnose. Automatic 13-anchor calibration and center head sweep, robust eye rays and leave-one-location-out validation. Distance, height and angles are approximate. No camera upload.
 
 - Live app: https://gaze.customer0.dev/
 - Canonical Spore: https://spore.customer0.dev/acoyfellow/astra-gaze
@@ -141,24 +141,44 @@ const PAGE = String.raw`<!doctype html>
   #calPrompt {min-width:min(480px,90vw);pointer-events:none} body.calibrating #hud,body.calibrating #helpBar {visibility:hidden}
   #welcome {max-height:70vh;overflow:auto} input[type=number],select{color:inherit;border:1px solid #38383d;background:#19191b;padding:5px;border-radius:4px;font:12px var(--mono)} input[type=number]{width:65px}
   #fallback {position:fixed;inset:25%;height:50%;width:50%;z-index:100;user-select:text}
+  #rulerModal {
+    position:fixed;inset:0;z-index:80;background:rgba(9,9,10,0.92);
+    display:flex;align-items:center;justify-content:center;padding:20px;
+  }
+  #rulerModal[hidden]{display:none}
+  #rulerCard {
+    max-width:560px;width:100%;background:var(--surface);border:1px solid var(--line);
+    border-radius:8px;padding:20px;font:13px/1.5 var(--sans);
+  }
+  #rulerCard h2 {margin:0 0 8px;font-size:17px;letter-spacing:-0.01em}
+  #rulerBox {
+    margin:16px auto;border:2px solid var(--field);background:rgba(56,189,248,0.10);
+    border-radius:8px;display:flex;align-items:center;justify-content:center;
+    font:12px/1.3 var(--mono);color:var(--field);position:relative;
+  }
+  #rulerSlider {width:100%;margin:8px 0;accent-color:var(--field)}
   @media(max-width:800px){#helpBar{display:none} #hud{top:3px;left:3px;right:3px;padding:6px} .hud-left,.hud-right{gap:5px} #quality{bottom:4px} #camWrap{right:4px;bottom:4px}}
 </style>
 </head>
 <body>
   <div id="hud">
     <div class="hud-left">
-      <span class="brand">astra-gaze / 04</span>
+      <span class="brand">astra-gaze / 05</span>
       <span class="stat">fps<b id="sFps">—</b></span>
       <span class="stat">infer<b id="sInfer">—</b></span>
       <span class="stat">dist<b id="sDist" class="field">—</b></span>
       <span class="stat">height<b id="sHeight" class="field">—</b></span>
       <span class="stat">state<b id="sState">idle</b></span>
       <span class="stat">hits<b id="sHits" class="good">0</b></span>
+      <span class="stat">s1<b id="sAdapt" class="field">0</b></span>
     </div>
     <div class="hud-right">
       <button id="btnStart" class="primary">Start camera</button>
       <button id="btnCal" disabled>Calibrate</button>
       <button id="btnFs">Fullscreen (F)</button>
+      <button id="btnRuler">Scale ruler</button>
+      <button id="btnMeasure" disabled>Measure (5-pt)</button>
+      <label title="S1 grounded online click adapter"><input type="checkbox" id="s1Adapt" checked> S1 adapt</label>
       <button id="debug" aria-pressed="false">Diagnostics</button>
       <label><input type="checkbox" id="dual" checked> Raw</label>
       <button id="copy">Copy diagnostics JSON</button>
@@ -181,7 +201,10 @@ const PAGE = String.raw`<!doctype html>
         <label>Bezel <input id="bezelCm" type="number" min="0" max="20" step="0.2" value="0.8"> cm</label>
       </p>
       <p>Amber is raw; blue is filtered. Space or a deliberate wink hits a target. Hold Shift and use the arrow keys for fine aim. D toggles diagnostics. Camera frames stay in this tab; Copy exports derived numbers only.</p>
-      <button id="btnStart2" class="primary">Start camera now</button>
+      <div style="display:flex;gap:10px;flex-wrap:wrap">
+        <button id="btnStart2" class="primary">Start camera now</button>
+        <button id="btnRuler2">Measure display with card / iPhone</button>
+      </div>
     </div>
   </div>
   <svg id="calRing" viewBox="0 0 46 46"><circle cx="23" cy="23" r="19" fill="none" stroke="rgba(56,189,248,0.18)" stroke-width="3"/><circle id="calArc" cx="23" cy="23" r="19" fill="none" stroke="#4ade80" stroke-width="3" stroke-linecap="round" stroke-dasharray="119.38" stroke-dashoffset="119.38" transform="rotate(-90 23 23)"/></svg><div id="calDot"></div>
@@ -191,6 +214,26 @@ const PAGE = String.raw`<!doctype html>
   <div id="helpBar"><b>SPACE</b> or <b>wink</b> = click &middot; <b>HOLD SHIFT</b> = fine-aim clutch &middot; <b>C</b> = recalibrate &middot; <b>ESC</b> = pause</div>
   <div id="camWrap" hidden><div id="view"><video id="cam" playsinline muted></video><canvas id="mesh"></canvas></div>
     <pre id="tele">Waiting for camera</pre><canvas id="map" width="640" height="244" hidden></canvas>
+  </div>
+  <div id="rulerModal" hidden>
+    <div id="rulerCard">
+      <h2>S0 Physical Scale Ruler (exact px/mm)</h2>
+      <p style="color:var(--dim);margin:0 0 10px">Hold a real object flat against your screen and drag the slider until the blue box matches its exact width.</p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;margin-bottom:8px">
+        <select id="rulerRef">
+          <option value="85.6" selected>Credit / ID card width (85.6 mm)</option>
+          <option value="71.6">iPhone width (71.6 mm)</option>
+          <option value="156.0">US Dollar bill length (156.0 mm)</option>
+        </select>
+        <span id="rulerReadout" style="font:12px/28px var(--mono);color:var(--ink)">—</span>
+      </div>
+      <div id="rulerBox" style="width:320px;height:202px">85.6 mm</div>
+      <input id="rulerSlider" type="range" min="120" max="700" step="1" value="320">
+      <div style="display:flex;justify-content:flex-end;gap:8px;margin-top:10px">
+        <button id="rulerCancel">Cancel</button>
+        <button id="rulerApply" class="primary">Apply exact display width</button>
+      </div>
+    </div>
   </div>
 <script type="module">
 import { FaceLandmarker, FilesetResolver } from "https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/vision_bundle.mjs";
@@ -378,6 +421,107 @@ function validate(anchors,sweep) {
     baseline:center(fs),anchors,sweep};
 }
 
+// --- S1 Grounded Online Click Adapter (Gatekeeper + damped bias/height RLS) ---
+const s1State = { updates: 0, rejected: 0, bx: 0, by: 0, kh: 0, lastVerdict: null };
+function resetS1() { s1State.updates = 0; s1State.rejected = 0; s1State.bx = 0; s1State.by = 0; s1State.kh = 0; $('sAdapt').textContent = '0'; }
+function applyS1(xy, f) {
+  const dh = (report?.baseline?.ey ?? f.ey) - f.ey;
+  return [xy[0] + s1State.bx, xy[1] + s1State.by + s1State.kh * dh];
+}
+function s1GateAndAdapt(targetXY, predXY, f, state) {
+  if (!$('s1Adapt')?.checked || !model || !report || !f) return { accepted: false, reason: 'disabled' };
+  if (Math.max(f.lBlink, f.rBlink) > 0.25) { s1State.rejected++; return { accepted: false, reason: 'blink' }; }
+  if (state === 'saccade') { s1State.rejected++; return { accepted: false, reason: 'saccade' }; }
+  const b = report.baseline;
+  if (Math.hypot(f.du - b.du, f.dv - b.dv) > 0.065) { s1State.rejected++; return { accepted: false, reason: 'binocular' }; }
+  const ex = targetXY[0] - predXY[0], ey = targetXY[1] - predXY[1], err = Math.hypot(ex, ey);
+  if (err < 2 || err > 180) { s1State.rejected++; return { accepted: false, reason: 'radius' }; }
+  const lr = 0.22;
+  s1State.bx = clamp(s1State.bx + lr * ex, -140, 140);
+  s1State.by = clamp(s1State.by + lr * ey, -140, 140);
+  const dh = b.ey - f.ey;
+  if (Math.abs(dh) > 1.5) s1State.kh = clamp(s1State.kh + 0.06 * (ey / dh), -18, 18);
+  s1State.updates++;
+  $('sAdapt').textContent = String(s1State.updates);
+  return { accepted: true, err };
+}
+
+// --- S0 2-Depth Parallax Lean-Drift Estimator ---
+function computeLeanDrift(modelAxes, sweepRows) {
+  if (!modelAxes || !sweepRows || sweepRows.length < 4) return null;
+  const zs = sweepRows.map(r => r.f.z), zm = avg(sweepRows.map(r => r.f), 'z');
+  const zSpan = Math.max(...zs) - Math.min(...zs);
+  if (zSpan < 2.0) return { zSpan, dxPer10cm: 0, dyPer10cm: 0, sufficient: false };
+  const errs = sweepRows.map(r => { const p = predict(modelAxes, r.f); return [p[0] - r.target[0], p[1] - r.target[1], r.f.z - zm]; });
+  const denom = errs.reduce((a, e) => a + e[2] * e[2], 0) + 1e-6;
+  const dxPer10cm = 10 * errs.reduce((a, e) => a + e[0] * e[2], 0) / denom;
+  const dyPer10cm = 10 * errs.reduce((a, e) => a + e[1] * e[2], 0) / denom;
+  return { zSpan, dxPer10cm, dyPer10cm, sufficient: true };
+}
+
+// --- S1 Structured Diagnostic Verdict ---
+function classifyDiagnostics(rep, emp) {
+  if (!rep) return { verdict: 'UNCALIBRATED', severity: 'info', why: 'Run calibration first.', nextStep: 'Press C to calibrate.' };
+  const [sx, sy] = rep.spans, [nx, ny] = rep.noise;
+  const snrY = sy / Math.max(0.05, ny);
+  if (rep.weak || sy < 1.2 || snrY < 2.5) {
+    return { verdict: 'LOW_VERTICAL_SNR', severity: 'warn', why: 'Vertical iris travel is only ' + fmt(sy, 2) + ' camera px (noise ' + fmt(ny, 2) + ' px).', nextStep: 'Move 15 cm closer to the camera or brighten front lighting, then press C.' };
+  }
+  const ld = rep.leanDrift;
+  if (ld?.sufficient && Math.hypot(ld.dxPer10cm, ld.dyPer10cm) > 42) {
+    return { verdict: 'CAMERA_MOUNT_MISMATCH', severity: 'warn', why: 'Lean-in parallax drifts ' + fmt(ld.dyPer10cm, 0) + ' px vertically per 10 cm lean.', nextStep: 'Check Camera mount preset (Top/Below/Left/Right) + run Scale ruler, then press C.' };
+  }
+  const deg = emp ? emp.rmseDeg : rep.rmseDeg;
+  if (deg > 3.5) {
+    return { verdict: 'HIGH_HOLDOUT_ERROR', severity: 'warn', why: (emp ? 'Empirical' : 'Holdout') + ' error is ~' + fmt(deg, 2) + '°.', nextStep: 'Use Fullscreen (F), keep head still on blue dots, and retry (C).' };
+  }
+  return { verdict: 'GOOD_LOCK', severity: 'good', why: (emp ? 'Empirical ' + fmt(emp.rmseMm, 1) + ' mm / ~' + fmt(emp.rmseDeg, 2) + '°' : 'Holdout ~' + fmt(rep.rmseDeg, 2) + '°') + ' · vertical travel ' + fmt(sy, 1) + ' px.', nextStep: 'Ready — click targets (Space/wink) and S1 will keep adapting to posture.' };
+}
+
+// --- S0 5-Dot Unseen Empirical Accuracy Meter ---
+const EMP_PTS = [[0.25,0.25],[0.75,0.25],[0.50,0.50],[0.25,0.75],[0.75,0.75]];
+let empIdx = 0, empResults = [], empiricalReport = null;
+function startEmpiricalMeasure() {
+  if (!running || !model) return;
+  stage = 'measure'; empIdx = 0; empResults = []; samples = []; since = performance.now();
+  targets.forEach(el => el.style.display = 'none');
+  raw.hidden = true; reticle.style.display = 'none';
+  document.body.classList.add('calibrating');
+  calDot.style.display = calRing.style.display = calPrompt.style.display = 'block';
+  positionEmpiricalDot();
+}
+function positionEmpiricalDot() {
+  since = performance.now(); samples = [];
+  const pt = cssPoint(EMP_PTS[empIdx]);
+  place(calDot, pt); place(calRing, pt); setRingProgress(0);
+  calDot.style.borderColor = '#a78bfa';
+  calPrompt.style.bottom = EMP_PTS[empIdx][1] > 0.62 ? 'auto' : '5%';
+  calPrompt.style.top = EMP_PTS[empIdx][1] > 0.62 ? '5%' : 'auto';
+  calPrompt.textContent = 'Empirical meter (' + (empIdx + 1) + ' / 5) · stare steadily at purple dot · Esc cancels';
+}
+function finishEmpiricalMeasure() {
+  exitCalibration();
+  const rmsPx = Math.sqrt(empResults.reduce((s, r) => s + r.px * r.px, 0) / empResults.length);
+  const rmsDeg = Math.sqrt(empResults.reduce((s, r) => s + r.deg * r.deg, 0) / empResults.length);
+  const biasXMm = (empResults.reduce((s, r) => s + r.dx, 0) / empResults.length) * geometry.cm * 10;
+  const biasYMm = (empResults.reduce((s, r) => s + r.dy, 0) / empResults.length) * geometry.cm * 10;
+  empiricalReport = {
+    points: empResults.length,
+    rmsePx: rmsPx,
+    rmseMm: rmsPx * geometry.cm * 10,
+    rmseDeg: rmsDeg,
+    biasMm: [biasXMm, biasYMm],
+    worstPx: Math.max(...empResults.map(r => r.px)),
+    results: empResults
+  };
+  s1State.lastVerdict = classifyDiagnostics(report, empiricalReport);
+  quality.hidden = false;
+  quality.style.color = s1State.lastVerdict.severity === 'good' ? '#4ade80' : '#fbbf24';
+  quality.textContent = '5-pt Empirical: ' + fmt(empiricalReport.rmseMm, 1) + ' mm (' + fmt(rmsPx, 0) + ' px / ~' + fmt(rmsDeg, 2) + '°) · bias (' + fmt(biasXMm, 1) + ', ' + fmt(biasYMm, 1) + ') mm · ' + s1State.lastVerdict.verdict;
+  targets.forEach(el => el.style.display = 'flex');
+  showPanel(true);
+}
+
 const $ = (id) => document.getElementById(id);
 const cam = $("cam"), reticle = $("reticle"), calDot = $("calDot"), calPrompt = $("calPrompt");
 const sFps = $("sFps"), sInfer = $("sInfer"), sDist = $("sDist"), sHeight = $("sHeight"), sState = $("sState"), sHits = $("sHits");
@@ -391,11 +535,11 @@ function spawnTargets() {
   [[0.20,0.28,72],[0.50,0.26,60],[0.80,0.28,52],[0.24,0.68,44],[0.52,0.64,36],[0.76,0.68,28]].forEach(([nx,ny,sz]) => {
     const el = document.createElement("div"); el.className = "target";
     el.style.left = (nx*100)+"%"; el.style.top = (ny*100)+"%"; el.style.width = sz+"px"; el.style.height = sz+"px";
-    el.textContent = sz+"px"; el.onclick = () => triggerHit(el); document.body.appendChild(el); targets.push(el);
+    el.textContent = sz+"px"; el.onclick = () => { if (lastFeat && model) { const b = el.getBoundingClientRect(); s1GateAndAdapt([b.left + b.width/2, b.top + b.height/2], applyS1(predict(model, lastFeat), lastFeat), lastFeat, filter.state); } triggerHit(el); }; document.body.appendChild(el); targets.push(el);
   });
 }
 function triggerHit(el) { hits++; sHits.textContent = String(hits); el.classList.add("hit"); setTimeout(() => el.classList.remove("hit"), 220); }
-function fireClickAt(x, y) { reticle.classList.add("clickFlash"); setTimeout(() => reticle.classList.remove("clickFlash"), 180); const el = document.elementFromPoint(x, y); if (el?.classList.contains("target")) triggerHit(el); }
+function fireClickAt(x, y) { reticle.classList.add("clickFlash"); setTimeout(() => reticle.classList.remove("clickFlash"), 180); const el = document.elementFromPoint(x, y); if (el?.classList.contains("target")) { if (lastFeat && model) { const b = el.getBoundingClientRect(); s1GateAndAdapt([b.left + b.width/2, b.top + b.height/2], applyS1(predict(model, lastFeat), lastFeat), lastFeat, filter.state); } triggerHit(el); } }
 const raw=$('raw'), panel=$('camWrap'), quality=$('quality'), mesh=$('mesh'), map=$('map'), widthInput=$('widthCm');
 const fmt=(n,d=1)=>Number.isFinite(n)?n.toFixed(d):'—';
 const cssPoint=([a,b])=>[a*geometry.w,b*geometry.h];
@@ -446,7 +590,7 @@ function startCalibration() {
   if(!running) return;
   geometry=computeGeometry();
   paused=false;dropPointer(); model=report=null; quality.hidden=map.hidden=true;
-  frames=[];anchors=[];sweep=[];index=0;blockedUntil=0;lostCount=0;
+  frames=[];anchors=[];sweep=[];index=0;blockedUntil=0;lostCount=0;empiricalReport=null;resetS1();if($('btnMeasure'))$('btnMeasure').disabled=true;
   $('welcome')?.remove(); targets.forEach(el=>el.remove());targets=[];
   document.body.classList.add('calibrating'); calDot.style.display=calRing.style.display=calPrompt.style.display='block';
   positionPoint();
@@ -469,7 +613,7 @@ function exitCalibration(){
   document.body.classList.remove('calibrating');stage='idle';calDot.style.display=calRing.style.display=calPrompt.style.display='none';
 }
 function finish() {
-  exitCalibration(); report=validate(anchors,sweep);report.rejectedFrames=lostCount;
+  exitCalibration(); report=validate(anchors,sweep);report.rejectedFrames=lostCount;report.leanDrift=computeLeanDrift(report.axes,sweep);s1State.lastVerdict=classifyDiagnostics(report,null);
   const {rmsePx,rmseDeg,weak,poor,coverage}=report;
   const littleMotion=coverage.z[1]-coverage.z[0]<2 && coverage.pitch[1]-coverage.pitch[0]<3;
   quality.hidden=false;quality.style.color=poor?'#fbbf24':'#a6e5ff';
@@ -477,7 +621,7 @@ function finish() {
     (weak?'Weak eye signal. Move closer, improve lighting and retry (C).':poor?'High error. Keep head still for blue dots; retry (C).':littleMotion?'Limited pose coverage · C to repeat':'D for residuals');
   drawMap();if(poor) showPanel(true);
   if(weak) { sState.textContent='retry';return; }
-  model=report.axes;spawnTargets();
+  model=report.axes;if($('btnMeasure'))$('btnMeasure').disabled=false;spawnTargets();
 }
 function collect(f,now,reason) {
   const elapsed=now-since;
@@ -485,6 +629,20 @@ function collect(f,now,reason) {
   if(reason){lostCount++;samples=[];setRingProgress(0);promptFor(reason);return;}
   if(elapsed<(index===0?650:350)) {promptFor('settling');return;}
   samples.push({f,t:now});
+  if(stage==='measure') {
+    samples = samples.filter(x => now - x.t < 900);
+    setRingProgress(Math.min(1, samples.length / 10));
+    if (samples.length >= 10) {
+      const fMed = center(samples.map(x => x.f));
+      const target = cssPoint(EMP_PTS[empIdx]);
+      const predicted = applyS1(predict(model, fMed), fMed);
+      const dx = predicted[0] - target[0], dy = predicted[1] - target[1];
+      empResults.push({ id: empIdx, target, predicted, dx, dy, px: Math.hypot(dx, dy), deg: angular(fMed, target, predicted) });
+      empIdx++;
+      if (empIdx >= EMP_PTS.length) finishEmpiricalMeasure(); else positionEmpiricalDot();
+    }
+    return;
+  }
   if(stage==='sweep') {
     if(samples.length>=3 && now-samples[0].t>=155) {
       sweep.push({f:center(samples.map(x=>x.f)),target:cssPoint(pts[0]),id:0});samples=[];
@@ -550,7 +708,11 @@ function diagnose(res,f,reason,record) {
     lines.push('Travel X/Y '+report.spans.map(n=>fmt(n,2)).join(' / ')+' camera px',
       'MAD σ X/Y  '+report.noise.map(n=>fmt(n,2)).join(' / ')+' px',
       'Regularized Gram κ∞ '+fmt(report.condition),
-      'LOO RMSE '+fmt(report.rmsePx,0)+' px / ~'+fmt(report.rmseDeg,2)+'°');
+      'LOO RMSE '+fmt(report.rmsePx,0)+' px / ~'+fmt(report.rmseDeg,2)+'°',
+      'Lean drift '+(report.leanDrift?.sufficient ? fmt(report.leanDrift.dxPer10cm,0)+' / '+fmt(report.leanDrift.dyPer10cm,0)+' px per 10cm' : 'need more lean'),
+      'S1 adapt '+s1State.updates+' ok / '+s1State.rejected+' rej · bias ('+fmt(s1State.bx,0)+','+fmt(s1State.by,0)+') px',
+      'S1 verdict '+(s1State.lastVerdict?.verdict || '—')+': '+(s1State.lastVerdict?.nextStep || ''));
+    if (empiricalReport) lines.push('Empirical 5-pt '+fmt(empiricalReport.rmseMm,1)+' mm / '+fmt(empiricalReport.rmsePx,0)+' px / ~'+fmt(empiricalReport.rmseDeg,2)+'°');
   }
   if(record.filtered)lines.push('Raw → filtered Δ '+fmt(Math.hypot(...record.raw.map((x,i)=>x-record.filtered[i])),0)+' CSS px');
   $('tele').textContent=lines.join('\n');
@@ -560,7 +722,7 @@ $('dual').onchange=()=>{raw.hidden=!$('dual').checked || !lastPtr;};
 $('copy').onclick=async()=>{
   const text=JSON.stringify({schema:'astra-gaze.diagnostics.v3',geometry,camera:[cam.videoWidth,cam.videoHeight],
     units:'relative ms, camera px, cm, degrees, normalized eye widths (u,v,du,dv), CSS px predictions',
-    calibration:report,frames},(k,v)=>typeof v==='number'?+v.toFixed(5):v);
+    calibration:report,empirical:empiricalReport,s1:s1State,frames},(k,v)=>typeof v==='number'?+v.toFixed(5):v);
   try {await navigator.clipboard.writeText(text);$('copy').textContent='Copied · '+frames.length+' frames';}
   catch {const box=$('fallback');box.hidden=false;box.value=text;box.focus();box.select();$('copy').textContent='Copy manually · Esc';}
   setTimeout(()=>$('copy').textContent='Copy diagnostics JSON',2400);
@@ -616,7 +778,7 @@ function loop(){
     diagnose(res,f,reason,r);return;
   }
   lastFeat=f;lastGood=now;
-  const xy=predict(model,f);r.raw=xy;
+  const xy=applyS1(predict(model,f),f);r.raw=xy;
   const bound=([x,y])=>[clamp(x,0,innerWidth-1),clamp(y,0,innerHeight-1)];
   raw.hidden=!$('dual').checked;place(raw,bound(xy));
   // Median-of-three before velocity tests: a single noisy camera sample must not
@@ -631,7 +793,35 @@ function loop(){
   targets.forEach(el=>{const b=el.getBoundingClientRect();el.classList.toggle('hovered',Math.hypot(out.x-b.left-b.width/2,out.y-b.top-b.height/2)<=b.width/2);});
   diagnose(res,f,'',r);
 }
-btnStart.onclick=btnStart2.onclick=startCamera;btnCal.onclick=startCalibration;$('btnFs').onclick=toggleFullscreen;
+// --- S0 Physical Scale Ruler wiring ---
+const rulerModal = $('rulerModal'), rulerBox = $('rulerBox'), rulerSlider = $('rulerSlider'), rulerRef = $('rulerRef'), rulerReadout = $('rulerReadout');
+try { const savedW = localStorage.getItem('astra_display_cm'); if (savedW && widthInput) widthInput.value = savedW; } catch {}
+function updateRulerUI() {
+  const px = +rulerSlider.value, mm = +rulerRef.value;
+  const aspect = mm === 85.6 ? 53.98 / 85.6 : mm === 71.6 ? 147.6 / 71.6 : 66.3 / 156.0;
+  rulerBox.style.width = px + 'px';
+  rulerBox.style.height = Math.min(260, Math.round(px * aspect)) + 'px';
+  rulerBox.textContent = mm.toFixed(1) + ' mm (' + px + ' CSS px)';
+  const pxPerMm = px / mm;
+  const dispCm = (screen.width / pxPerMm) / 10;
+  rulerReadout.textContent = pxPerMm.toFixed(2) + ' px/mm → display ' + dispCm.toFixed(1) + ' cm';
+}
+function openRuler() { if (!rulerModal) return; rulerModal.hidden = false; updateRulerUI(); }
+if (rulerSlider) rulerSlider.oninput = updateRulerUI;
+if (rulerRef) rulerRef.onchange = updateRulerUI;
+if ($('btnRuler')) $('btnRuler').onclick = openRuler;
+if ($('btnRuler2')) $('btnRuler2').onclick = openRuler;
+if ($('rulerCancel')) $('rulerCancel').onclick = () => { rulerModal.hidden = true; };
+if ($('rulerApply')) $('rulerApply').onclick = () => {
+  const px = +rulerSlider.value, mm = +rulerRef.value;
+  const dispCm = ((screen.width / (px / mm)) / 10).toFixed(1);
+  if (widthInput) widthInput.value = dispCm;
+  try { localStorage.setItem('astra_display_cm', dispCm); } catch {}
+  rulerModal.hidden = true;
+  if (geometry) { geometry = computeGeometry(); }
+};
+
+btnStart.onclick=btnStart2.onclick=startCamera;btnCal.onclick=startCalibration;$('btnFs').onclick=toggleFullscreen;if($('btnMeasure'))$('btnMeasure').onclick=startEmpiricalMeasure;
 btnReset.onclick=()=>{hits=0;sHits.textContent='0';};
 function cancel(message){
   exitCalibration();dropPointer();model=null;report=null;map.hidden=true;
@@ -675,7 +865,7 @@ export default {
         url: "https://gaze.customer0.dev/",
         spore: "https://spore.customer0.dev/acoyfellow/astra-gaze",
         github: "https://github.com/acoyfellow/astra-gaze",
-        version: "0.4.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
+        version: "0.5.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
       }, null, 2), { headers: { ...cors, "content-type": "application/json; charset=utf-8" } });
     }
 
@@ -683,17 +873,38 @@ export default {
       return new Response(LLMS_TXT, { headers: { ...cors, "content-type": "text/plain; charset=utf-8" } });
     }
 
+    if (url.pathname === "/api/diagnose" && request.method === "POST") {
+      const data = await request.json().catch(() => ({}));
+      const cal = data.calibration || {};
+      const emp = data.empirical || null;
+      const spans = Array.isArray(cal.spans) ? cal.spans : [0, 0];
+      const noise = Array.isArray(cal.noise) ? cal.noise : [1, 1];
+      const ld = cal.leanDrift || null;
+      const deg = emp?.rmseDeg ?? cal.rmseDeg ?? 99;
+      let verdict = "GOOD_LOCK", severity = "good", why = "Calibration looks healthy.", nextStep = "Use Space/wink to click targets; S1 online adaptation will refine posture drift.";
+      if (!cal.residuals) {
+        verdict = "UNCALIBRATED"; severity = "info"; why = "No calibration report supplied."; nextStep = "Run 13-dot calibration first.";
+      } else if (cal.weak || spans[1] < 1.2 || spans[1] / Math.max(0.05, noise[1]) < 2.5) {
+        verdict = "LOW_VERTICAL_SNR"; severity = "warn"; why = "Vertical iris travel (" + spans[1].toFixed(2) + " px) is too close to noise (" + noise[1].toFixed(2) + " px)."; nextStep = "Move 15 cm closer to camera, brighten face lighting, and recalibrate.";
+      } else if (ld?.sufficient && Math.hypot(ld.dxPer10cm || 0, ld.dyPer10cm || 0) > 42) {
+        verdict = "CAMERA_MOUNT_MISMATCH"; severity = "warn"; why = "Lean parallax shifts pointer by " + (ld.dyPer10cm || 0).toFixed(0) + " px per 10 cm."; nextStep = "Run Scale ruler and verify Camera mount preset (Top/Below/Left/Right).";
+      } else if (deg > 3.5) {
+        verdict = "HIGH_HOLDOUT_ERROR"; severity = "warn"; why = "Holdout/empirical error is " + deg.toFixed(2) + " deg."; nextStep = "Enter Fullscreen (F), keep head still on blue dots, and recalibrate.";
+      }
+      return new Response(JSON.stringify({ ok: true, schema: "astra-gaze.s1.diagnose.v1", verdict, severity, why, nextStep, metrics: { spans, noise, rmseDeg: deg, leanDrift: ld } }, null, 2), { headers: { ...cors, "content-type": "application/json; charset=utf-8" } });
+    }
+
     if (url.pathname === "/mcp" && request.method === "POST") {
       const body = await request.json().catch(() => ({}));
       const id = body.id ?? null;
       if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.4.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.5.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/list") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "gaze_status", description: "Return astra-gaze live status and 32-seed benchmark gate metrics", inputSchema: { type: "object", properties: {} } }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/call") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.4.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.5.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }), { headers: { ...cors, "content-type": "application/json" } });
     }
