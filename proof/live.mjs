@@ -6,7 +6,7 @@ import worker from '../src/worker.js';
 const request=(path,init)=>worker.fetch(new Request('https://test.invalid'+path,init));
 const page=await request('/');
 assert.equal(page.headers.get('permissions-policy'),'camera=(self)');
-assert.equal((await (await request('/status.json')).json()).version,'0.5.1');
+assert.equal((await (await request('/status.json')).json()).version,'0.6.0');
 assert.match(await (await request('/llms.txt')).text(),/holdout|leave-one-location/i);
 assert.equal((await (await request('/mcp',{method:'POST',body:JSON.stringify({method:'tools/list',id:1})})).json()).result.tools[0].name,'gaze_status');
 const diagLow = await (await request('/api/diagnose',{method:'POST',body:JSON.stringify({calibration:{residuals:[1],spans:[4,0.8],noise:[0.3,0.4],rmseDeg:1.5}})})).json();
@@ -69,8 +69,19 @@ assert.equal(geometry.ox, 1440/2 - 500);
 const fClean = { ...synthetic([500, 400], 1), lBlink: 0.05, rBlink: 0.05 };
 const rBlink = s1GateAndAdapt([520, 410], [500, 400], { ...fClean, lBlink: 0.7 }, 'locked');
 assert.equal(rBlink.accepted, false); assert.equal(rBlink.reason, 'blink');
-const rOk = s1GateAndAdapt([520, 410], [500, 400], fClean, 'locked');
-assert.equal(rOk.accepted, true); assert.ok(s1State.bx > 0 && s1State.by > 0);
+// Perturb ray offset to simulate ~90px raw optical error, then hillclimb 6 confirmed intents and prove error shrinks!
+model[0].b[0] += 0.05; model[1].b[0] -= 0.04;
+const pBefore = predict(model, fClean);
+const errBefore = Math.hypot(pBefore[0] - 500, pBefore[1] - 400);
+assert.ok(errBefore > 50, 'expected perturbed error > 50px');
+for (let step = 0; step < 6; step++) {
+  const pred = predict(model, fClean);
+  const res = s1GateAndAdapt([500, 400], pred, fClean, 'locked');
+  assert.equal(res.accepted, true);
+}
+const pAfter = predict(model, fClean);
+const errAfter = Math.hypot(pAfter[0] - 500, pAfter[1] - 400);
+assert.ok(errAfter < errBefore * 0.45, 'expected hillclimb to cut error by >55%: ' + errBefore + ' -> ' + errAfter);
 assert.equal(classifyDiagnostics(report, null).verdict, 'GOOD_LOCK');
 `,c);
 console.log('PASS served module, HTTP routes, blink, MAD trim, automatic calibration, ray round-trip, LOO isolation and weak signal');

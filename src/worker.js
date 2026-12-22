@@ -92,7 +92,9 @@ const PAGE = String.raw`<!doctype html>
     color: var(--dim); font: 500 11px/1 var(--mono);
     display: flex; align-items: center; justify-content: center; cursor: pointer; z-index: 15;
   }
-  .target.hovered { border-color: var(--field); background: rgba(56,189,248,0.14); color: var(--ink); }
+  .target.hovered { border-color: var(--field); background: rgba(56,189,248,0.16); color: var(--ink); box-shadow: 0 0 0 6px rgba(56,189,248,0.16); }
+  .target.focused { border-color: var(--good); background: rgba(74,222,128,0.14); color: var(--ink); box-shadow: 0 0 0 8px rgba(74,222,128,0.22); }
+  .dwellSvg { position:absolute; inset:-6px; width:calc(100% + 12px); height:calc(100% + 12px); pointer-events:none; }
   .target.hit { border-color: var(--good); background: rgba(74,222,128,0.22); color: var(--good); transform: translate(-50%, -50%) scale(0.92); }
   #calDot {
     position: fixed; z-index: 40; display: none; width: 28px; height: 28px; border-radius: 50%;
@@ -163,7 +165,7 @@ const PAGE = String.raw`<!doctype html>
 <body>
   <div id="hud">
     <div class="hud-left">
-      <span class="brand">astra-gaze / 05.1</span>
+      <span class="brand">astra-gaze / 06 · intent</span>
       <span class="stat">fps<b id="sFps">—</b></span>
       <span class="stat">infer<b id="sInfer">—</b></span>
       <span class="stat">dist<b id="sDist" class="field">—</b></span>
@@ -171,6 +173,7 @@ const PAGE = String.raw`<!doctype html>
       <span class="stat">state<b id="sState">idle</b></span>
       <span class="stat">hits<b id="sHits" class="good">0</b></span>
       <span class="stat">s1<b id="sAdapt" class="field">0</b></span>
+      <span class="stat" title="Rolling raw optical gap before intent snap">gap<b id="sGap" class="good">—</b></span>
     </div>
     <div class="hud-right">
       <button id="btnStart" class="primary">Start camera</button>
@@ -179,7 +182,8 @@ const PAGE = String.raw`<!doctype html>
       <button id="btnRuler">Scale ruler</button>
       <button id="btnMeasure" disabled>Measure (5-pt)</button>
       <label title="S1 grounded online click adapter"><input type="checkbox" id="s1Adapt" checked> S1 adapt</label>
-      <label title="Vision-Pro-style soft magnetic snap on clickable targets"><input type="checkbox" id="magnet" checked> Magnet</label>
+      <label title="Nearest-target Voronoi intent focus with hysteresis"><input type="checkbox" id="magnet" checked> Intent focus</label>
+      <label title="Hands-free stare-to-click (650 ms dwell)"><input type="checkbox" id="dwell"> Dwell click</label>
       <button id="debug" aria-pressed="false">Diagnostics</button>
       <label><input type="checkbox" id="dual" checked> Raw</label>
       <button id="copy">Copy diagnostics JSON</button>
@@ -457,29 +461,68 @@ function validate(anchors,sweep) {
     baseline:center(fs),anchors,sweep};
 }
 
-// --- S1 Grounded Online Click Adapter (Gatekeeper + damped bias/height RLS) ---
-const s1State = { updates: 0, rejected: 0, bx: 0, by: 0, kh: 0, lastVerdict: null };
-function resetS1() { s1State.updates = 0; s1State.rejected = 0; s1State.bx = 0; s1State.by = 0; s1State.kh = 0; $('sAdapt').textContent = '0'; }
+// --- S1 Grounded Hillclimb Optimizer (updates actual 6 ray parameters + bias on every confirmed intent) ---
+const s1State = { updates: 0, rejected: 0, bx: 0, by: 0, kh: 0, gapHistory: [], lastVerdict: null };
+let intentFocusEl = null, dwellTargetEl = null, dwellStartMs = 0, dwellCooldownUntil = 0;
+function resetS1() {
+  s1State.updates = 0; s1State.rejected = 0; s1State.bx = 0; s1State.by = 0; s1State.kh = 0; s1State.gapHistory = [];
+  intentFocusEl = null; dwellTargetEl = null; dwellStartMs = 0;
+  if ($('sAdapt')) $('sAdapt').textContent = '0';
+  if ($('sGap')) $('sGap').textContent = '—';
+}
 function applyS1(xy, f) {
   const dh = (report?.baseline?.ey ?? f.ey) - f.ey;
   return [xy[0] + s1State.bx, xy[1] + s1State.by + s1State.kh * dh];
 }
 function s1GateAndAdapt(targetXY, predXY, f, state) {
   if (!$('s1Adapt')?.checked || !model || !report || !f) return { accepted: false, reason: 'disabled' };
-  if (Math.max(f.lBlink, f.rBlink) > 0.25) { s1State.rejected++; return { accepted: false, reason: 'blink' }; }
+  if (Math.max(f.lBlink, f.rBlink) > 0.28) { s1State.rejected++; return { accepted: false, reason: 'blink' }; }
   if (state === 'saccade') { s1State.rejected++; return { accepted: false, reason: 'saccade' }; }
   const b = report.baseline;
-  if (Math.hypot(f.du - b.du, f.dv - b.dv) > 0.065) { s1State.rejected++; return { accepted: false, reason: 'binocular' }; }
+  if (Math.hypot(f.du - b.du, f.dv - b.dv) > 0.075) { s1State.rejected++; return { accepted: false, reason: 'binocular' }; }
   const ex = targetXY[0] - predXY[0], ey = targetXY[1] - predXY[1], err = Math.hypot(ex, ey);
-  if (err < 2 || err > 180) { s1State.rejected++; return { accepted: false, reason: 'radius' }; }
-  const lr = 0.22;
-  s1State.bx = clamp(s1State.bx + lr * ex, -140, 140);
-  s1State.by = clamp(s1State.by + lr * ey, -140, 140);
+  // Wide 320px hillclimb capture radius so even rough calibrations rapidly self-correct!
+  if (err < 2 || err > 320) { s1State.rejected++; return { accepted: false, reason: 'radius' }; }
+
+  // 1. Direct normalized-LMS hillclimb step on the 6 physical ray parameters (offset, iris_gain, head_gain) per axis!
+  const desiredRay = local(f, ...ray(f, targetXY));
+  for (let axis = 0; axis < 2; axis++) {
+    const ax = model[axis];
+    const x = [1, (f[ax.k] - ax.u0) / 0.05, (f[ax.h] - ax.h0) / 0.1];
+    const predRay = dot(ax.b, x);
+    const eRay = clamp(desiredRay[axis] - predRay, -0.12, 0.12);
+    const norm2 = 1.5 + x[1] * x[1] + x[2] * x[2];
+    const step = 0.24 / norm2;
+    ax.b[0] += step * eRay;
+    ax.b[1] = clamp(ax.b[1] + step * 0.65 * eRay * x[1], 0.025, 0.40);
+    ax.b[2] = clamp(ax.b[2] + step * 0.45 * eRay * x[2], -0.02, 0.14);
+  }
+  // 2. Small residual height-coupling adapter for posture shifts
   const dh = b.ey - f.ey;
-  if (Math.abs(dh) > 1.5) s1State.kh = clamp(s1State.kh + 0.06 * (ey / dh), -18, 18);
+  if (Math.abs(dh) > 1.5) s1State.kh = clamp(s1State.kh + 0.05 * (ey / dh), -18, 18);
+
   s1State.updates++;
-  $('sAdapt').textContent = String(s1State.updates);
-  return { accepted: true, err };
+  s1State.gapHistory.push(Math.round(err));
+  if (s1State.gapHistory.length > 8) s1State.gapHistory.shift();
+  const avgGap = s1State.gapHistory.reduce((a, v) => a + v, 0) / s1State.gapHistory.length;
+  if ($('sAdapt')) $('sAdapt').textContent = String(s1State.updates);
+  if ($('sGap')) $('sGap').textContent = Math.round(avgGap) + 'px';
+  return { accepted: true, err, avgGap };
+}
+// Nearest-target Voronoi intent selector with hysteresis (ignores raw jitter, locks onto the intended control)
+function pickIntentTarget(fx, fy, currentEl, targetEls) {
+  if (!targetEls.length) return null;
+  let bestEl = null, bestScore = Infinity, bestDist = Infinity;
+  for (const el of targetEls) {
+    const b = el.getBoundingClientRect();
+    const cx = b.left + b.width / 2, cy = b.top + b.height / 2;
+    const d = Math.hypot(fx - cx, fy - cy);
+    // Hysteresis bonus: sticky once focused so jitter never flickers between neighbors
+    const score = el === currentEl ? d * 0.72 : d;
+    if (score < bestScore) { bestScore = score; bestEl = el; bestDist = d; }
+  }
+  // Max capture radius: 220 CSS px (covers sloppy optical gaze while still allowing empty-space rest)
+  return bestDist <= 220 ? bestEl : null;
 }
 
 // --- S0 2-Depth Parallax Lean-Drift Estimator ---
@@ -571,11 +614,27 @@ function spawnTargets() {
   [[0.20,0.28,72],[0.50,0.26,60],[0.80,0.28,52],[0.24,0.68,44],[0.52,0.64,36],[0.76,0.68,28]].forEach(([nx,ny,sz]) => {
     const el = document.createElement("div"); el.className = "target";
     el.style.left = (nx*100)+"%"; el.style.top = (ny*100)+"%"; el.style.width = sz+"px"; el.style.height = sz+"px";
-    el.textContent = sz+"px"; el.onclick = () => { if (lastFeat && model) { const b = el.getBoundingClientRect(); s1GateAndAdapt([b.left + b.width/2, b.top + b.height/2], applyS1(predict(model, lastFeat), lastFeat), lastFeat, filter.state); } triggerHit(el); }; document.body.appendChild(el); targets.push(el);
+    el.innerHTML = '<span>' + sz + 'px</span><svg class="dwellSvg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" fill="none" stroke="#4ade80" stroke-width="5" stroke-linecap="round" stroke-dasharray="289" stroke-dashoffset="289" transform="rotate(-90 50 50)"/></svg>';
+    el.onclick = () => confirmTarget(el); document.body.appendChild(el); targets.push(el);
   });
 }
 function triggerHit(el) { hits++; sHits.textContent = String(hits); el.classList.add("hit"); setTimeout(() => el.classList.remove("hit"), 220); }
-function fireClickAt(x, y) { reticle.classList.add("clickFlash"); setTimeout(() => reticle.classList.remove("clickFlash"), 180); const el = document.elementFromPoint(x, y); if (el?.classList.contains("target")) { if (lastFeat && model) { const b = el.getBoundingClientRect(); s1GateAndAdapt([b.left + b.width/2, b.top + b.height/2], applyS1(predict(model, lastFeat), lastFeat), lastFeat, filter.state); } triggerHit(el); } }
+function confirmTarget(el) {
+  if (!el) return;
+  if (lastFeat && model) {
+    const b = el.getBoundingClientRect();
+    const rawPred = applyS1(predict(model, lastFeat), lastFeat);
+    s1GateAndAdapt([b.left + b.width / 2, b.top + b.height / 2], rawPred, lastFeat, filter.state);
+  }
+  triggerHit(el);
+}
+function fireClickAt(x, y) {
+  reticle.classList.add("clickFlash");
+  setTimeout(() => reticle.classList.remove("clickFlash"), 180);
+  const direct = document.elementFromPoint(x, y);
+  const el = direct?.classList.contains("target") ? direct : ($('magnet')?.checked ? intentFocusEl : null);
+  if (el) confirmTarget(el);
+}
 const raw=$('raw'), panel=$('camWrap'), quality=$('quality'), mesh=$('mesh'), map=$('map'), widthInput=$('widthCm');
 const fmt=(n,d=1)=>Number.isFinite(n)?n.toFixed(d):'—';
 const cssPoint=([a,b])=>[a*geometry.w,b*geometry.h];
@@ -822,30 +881,46 @@ function loop(){
   const trimMean=arr=>{if(arr.length<4)return median(arr);const s=Float64Array.from(arr).sort();let sum=0;for(let k=1;k<s.length-1;k++)sum+=s[k];return sum/(s.length-2);};
   const [x,y]=bound([0,1].map(i=>trimMean(history3.map(v=>v[i]))));
   const out=filter.update(x,y,now/1000,f.yaw,f.pitch);
-  let fx=out.x, fy=out.y, hoveredEl=null;
-  // Vision-Pro-style soft magnetic snap on clickable targets (only when Magnet is checked and not in clutch fine-aim)
+  let fx=out.x, fy=out.y;
+  // Intent-first Voronoi target selection with hysteresis: picks WHICH button you mean even with 40-150px raw webcam error!
   if($('magnet')?.checked && out.state!=='clutch' && targets.length) {
-    let bestD=Infinity, bestEl=null, bestC=null, bestHalo=0;
-    for(const el of targets){
-      const b=el.getBoundingClientRect();
+    intentFocusEl = pickIntentTarget(fx, fy, intentFocusEl, targets);
+    if(intentFocusEl) {
+      const b=intentFocusEl.getBoundingClientRect();
       const cx=b.left+b.width/2, cy=b.top+b.height/2;
-      const halo=Math.max(b.width*0.9, b.width/2 + 44);
-      const d=Math.hypot(fx-cx, fy-cy);
-      if(d<halo && d<bestD){bestD=d;bestEl=el;bestC=[cx,cy];bestHalo=halo;}
+      fx = fx + 0.85 * (cx - fx);
+      fy = fy + 0.85 * (cy - fy);
     }
-    if(bestEl){
-      const pull=clamp(1 - bestD/bestHalo, 0, 1);
-      const snap=pull > 0.35 ? 0.82 : pull * 1.4;
-      fx = fx + snap * (bestC[0] - fx);
-      fy = fy + snap * (bestC[1] - fy);
-      hoveredEl = bestEl;
-    }
+  } else {
+    intentFocusEl = null;
   }
   lastPtr=r.filtered=bound([fx,fy]);r.state=out.state;
   reticle.style.display='block';place(reticle,lastPtr);
-  reticle.classList.toggle('locked',out.state==='locked' || !!hoveredEl);reticle.classList.toggle('clutch',out.state==='clutch');
-  sState.textContent=hoveredEl ? out.state + ' · magnet' : out.state;
-  targets.forEach(el=>{const b=el.getBoundingClientRect();el.classList.toggle('hovered',el===hoveredEl || Math.hypot(fx-b.left-b.width/2,fy-b.top-b.height/2)<=b.width/2+6);});
+  reticle.classList.toggle('locked',out.state==='locked' || !!intentFocusEl);reticle.classList.toggle('clutch',out.state==='clutch');
+  sState.textContent=intentFocusEl ? 'intent locked' : out.state;
+
+  // Update target focus rings & optional hands-free Dwell Click (650ms)
+  const dwellOn = !!$('dwell')?.checked;
+  if (dwellOn && intentFocusEl && now >= dwellCooldownUntil) {
+    if (dwellTargetEl !== intentFocusEl) { dwellTargetEl = intentFocusEl; dwellStartMs = now; }
+    const frac = clamp((now - dwellStartMs) / 650, 0, 1);
+    if (frac >= 1) {
+      confirmTarget(intentFocusEl);
+      dwellCooldownUntil = now + 750;
+      dwellStartMs = now + 750;
+    }
+  } else {
+    dwellTargetEl = null; dwellStartMs = 0;
+  }
+  targets.forEach(el => {
+    const isFocused = el === intentFocusEl;
+    el.classList.toggle('focused', isFocused);
+    const arc = el.querySelector?.('circle');
+    if (arc) {
+      const frac = (dwellOn && isFocused && el === dwellTargetEl && now >= dwellCooldownUntil) ? clamp((now - dwellStartMs) / 650, 0, 1) : 0;
+      arc.style.strokeDashoffset = String(289 * (1 - frac));
+    }
+  });
   diagnose(res,f,'',r);
 }
 // --- S0 Physical Scale Ruler wiring ---
@@ -920,7 +995,7 @@ export default {
         url: "https://gaze.customer0.dev/",
         spore: "https://spore.customer0.dev/acoyfellow/astra-gaze",
         github: "https://github.com/acoyfellow/astra-gaze",
-        version: "0.5.1", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
+        version: "0.6.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
       }, null, 2), { headers: { ...cors, "content-type": "application/json; charset=utf-8" } });
     }
 
@@ -953,13 +1028,13 @@ export default {
       const body = await request.json().catch(() => ({}));
       const id = body.id ?? null;
       if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.5.1" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.6.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/list") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "gaze_status", description: "Return astra-gaze live status and 32-seed benchmark gate metrics", inputSchema: { type: "object", properties: {} } }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/call") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.5.1", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.6.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }), { headers: { ...cors, "content-type": "application/json" } });
     }
