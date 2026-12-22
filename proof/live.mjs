@@ -6,13 +6,14 @@ import worker from '../src/worker.js';
 const request=(path,init)=>worker.fetch(new Request('https://test.invalid'+path,init));
 const page=await request('/');
 assert.equal(page.headers.get('permissions-policy'),'camera=(self)');
-assert.equal((await (await request('/status.json')).json()).version,'0.6.0');
+assert.equal((await (await request('/status.json')).json()).version,'0.7.0');
 assert.match(await (await request('/llms.txt')).text(),/holdout|leave-one-location/i);
 assert.equal((await (await request('/mcp',{method:'POST',body:JSON.stringify({method:'tools/list',id:1})})).json()).result.tools[0].name,'gaze_status');
 const diagLow = await (await request('/api/diagnose',{method:'POST',body:JSON.stringify({calibration:{residuals:[1],spans:[4,0.8],noise:[0.3,0.4],rmseDeg:1.5}})})).json();
 assert.equal(diagLow.verdict,'LOW_VERTICAL_SNR');
 const diagOk = await (await request('/api/diagnose',{method:'POST',body:JSON.stringify({calibration:{residuals:[1],spans:[6,3.2],noise:[0.2,0.2],rmseDeg:1.2}})})).json();
 assert.equal(diagOk.verdict,'GOOD_LOCK');
+assert.match(await (await request('/bridge.py')).text(), /CGEventCreateMouseEvent/);
 const js=(await page.text()).split('<script type="module">')[1].split('</script>')[0].replace(/^import .*;$/m,'');
 const no=()=>{},classList={add:no,remove:no,toggle:no},g=new Proxy({},{get:()=>no});
 function el(){return {style:{},checked:true,classList,remove:no,appendChild:no,getContext:()=>g,setAttribute:no,getBoundingClientRect:()=>({left:0,top:0,width:10,height:10})};}

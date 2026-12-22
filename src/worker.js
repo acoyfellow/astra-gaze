@@ -96,6 +96,64 @@ const PAGE = String.raw`<!doctype html>
   .target.focused { border-color: var(--good); background: rgba(74,222,128,0.14); color: var(--ink); box-shadow: 0 0 0 8px rgba(74,222,128,0.22); }
   .dwellSvg { position:absolute; inset:-6px; width:calc(100% + 12px); height:calc(100% + 12px); pointer-events:none; }
   .target.hit { border-color: var(--good); background: rgba(74,222,128,0.22); color: var(--good); transform: translate(-50%, -50%) scale(0.92); }
+  #workspace {
+    position: fixed; inset: 66px 14px 54px 14px; z-index: 12;
+    display: none; grid-template-columns: minmax(0, 1.35fr) minmax(280px, 0.85fr); gap: 14px;
+  }
+  #workspace.active { display: grid; }
+  @media(max-width:900px){ #workspace { grid-template-columns: 1fr; overflow: auto; } }
+  .pane {
+    background: var(--surface); border: 1px solid var(--line); border-radius: 8px;
+    display: flex; flex-direction: column; min-height: 0; overflow: hidden;
+  }
+  .pane-head {
+    display: flex; justify-content: space-between; align-items: center; gap: 8px;
+    padding: 10px 14px; border-bottom: 1px solid var(--line);
+    font: 11.5px/1.2 var(--mono); color: var(--dim);
+  }
+  #readerScroll {
+    flex: 1; overflow-y: auto; padding: 18px 22px; scroll-behavior: auto;
+    font: 16px/1.7 var(--sans); color: var(--ink); position: relative;
+  }
+  #readerScroll h2 { font-size: 20px; margin: 18px 0 8px; letter-spacing: -0.02em; }
+  #readerScroll h2:first-child { margin-top: 0; }
+  #readerScroll p { color: #d6d6d2; margin: 0 0 14px; }
+  #readerScroll .scrollZoneHint {
+    position: sticky; font: 10.5px/1 var(--mono); color: var(--faint);
+    text-align: center; padding: 4px 0; pointer-events: none;
+  }
+  .actionGrid {
+    display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; padding: 14px;
+  }
+  .gazeBtn {
+    position: relative; min-height: 68px; padding: 12px 14px;
+    border-radius: 8px; border: 1.5px solid #2e2e34; background: #161619;
+    color: var(--ink); font: 500 13px/1.3 var(--mono); text-align: left;
+    display: flex; flex-direction: column; justify-content: space-between; cursor: pointer;
+    transition: border-color 80ms, background 80ms, box-shadow 80ms;
+  }
+  .gazeBtn small { font-size: 11px; color: var(--dim); font-weight: 400; }
+  .gazeBtn.focused {
+    border-color: var(--good); background: rgba(74,222,128,0.12);
+    box-shadow: 0 0 0 4px rgba(74,222,128,0.18);
+  }
+  .gazeBtn.hit {
+    border-color: var(--field); background: rgba(56,189,248,0.22);
+  }
+  .gazeBtn .dwellBar {
+    position: absolute; left: 0; bottom: 0; height: 3px; width: 0%;
+    background: var(--good); border-radius: 0 0 0 6px; pointer-events: none;
+  }
+  #noteBox {
+    margin: 0 14px 14px; flex: 1; min-height: 90px; resize: none;
+    background: #0d0d0f; color: var(--ink); border: 1px solid var(--line); border-radius: 6px;
+    padding: 10px 12px; font: 13px/1.5 var(--mono); user-select: text;
+  }
+  #bridgeStatus {
+    margin: 0 14px 14px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 6px;
+    background: #0d0d0f; font: 11px/1.5 var(--mono); color: var(--dim);
+  }
+  #bridgeStatus code { color: var(--field); user-select: text; }
   #calDot {
     position: fixed; z-index: 40; display: none; width: 28px; height: 28px; border-radius: 50%;
     transform: translate(-50%, -50%); border: 2px solid var(--field); background: rgba(56,189,248,0.2); pointer-events: none;
@@ -165,7 +223,7 @@ const PAGE = String.raw`<!doctype html>
 <body>
   <div id="hud">
     <div class="hud-left">
-      <span class="brand">astra-gaze / 06 · intent</span>
+      <span class="brand">astra-gaze / 07</span>
       <span class="stat">fps<b id="sFps">—</b></span>
       <span class="stat">infer<b id="sInfer">—</b></span>
       <span class="stat">dist<b id="sDist" class="field">—</b></span>
@@ -184,6 +242,7 @@ const PAGE = String.raw`<!doctype html>
       <label title="S1 grounded online click adapter"><input type="checkbox" id="s1Adapt" checked> S1 adapt</label>
       <label title="Nearest-target Voronoi intent focus with hysteresis"><input type="checkbox" id="magnet" checked> Intent focus</label>
       <label title="Hands-free stare-to-click (650 ms dwell)"><input type="checkbox" id="dwell"> Dwell click</label>
+      <label title="Stream gaze pointer to local macOS CGEvent bridge (ws://127.0.0.1:8788)"><input type="checkbox" id="osBridge"> OS Cursor</label>
       <button id="debug" aria-pressed="false">Diagnostics</button>
       <label><input type="checkbox" id="dual" checked> Raw</label>
       <button id="copy">Copy diagnostics JSON</button>
@@ -212,7 +271,50 @@ const PAGE = String.raw`<!doctype html>
       </div>
     </div>
   </div>
-  <svg id="calRing" viewBox="0 0 46 46"><circle cx="23" cy="23" r="19" fill="none" stroke="rgba(56,189,248,0.18)" stroke-width="3"/><circle id="calArc" cx="23" cy="23" r="19" fill="none" stroke="#4ade80" stroke-width="3" stroke-linecap="round" stroke-dasharray="119.38" stroke-dashoffset="119.38" transform="rotate(-90 23 23)"/></svg><div id="calDot"></div>
+  <svg id="calRing" viewBox="0 0 46 46"><circle cx="23" cy="23" r="19" fill="none" stroke="rgba(56,189,248,0.18)" stroke-width="3"/><circle id="calArc" cx="23" cy="23" r="19" fill="none" stroke="#4ade80" stroke-width="3" stroke-linecap="round" stroke-dasharray="119.38" stroke-dashoffset="119.38" transform="rotate(-90 23 23)"/></svg>  <div id="workspace">
+    <div class="pane">
+      <div class="pane-head">
+        <span>HANDS-FREE GAZE READER · look near top/bottom edge to auto-scroll</span>
+        <span id="scrollState">scroll: idle</span>
+      </div>
+      <div id="readerScroll">
+        <h2>Hands-Free Reading &amp; Control</h2>
+        <p>Look near the bottom edge of this pane and it scrolls smoothly down as you read. Look near the top edge to scroll back up. Look at the middle to hold still. No mouse, no trackpad.</p>
+        <h2>How Intent Focus Works</h2>
+        <p>Every real button on the right owns an intent focus zone with sticky hysteresis. Even with 40–100 px of raw 720p webcam noise, looking at an action highlights it cleanly in green. Press Space, do a deliberate wink, or turn on Dwell Click (650 ms) to trigger it.</p>
+        <h2>Continuous S1 Hillclimb</h2>
+        <p>Every action you confirm — whether with your eyes, keyboard, or mouse — feeds the S1 grounding gate and nudges the 6 physical ray parameters toward your exact posture and screen geometry. Watch the HUD gap readout tighten as you work.</p>
+        <h2>Drive Your Real macOS Cursor</h2>
+        <p>Want your eyes to move and click your actual Mac mouse cursor across every app? Run the 40-line local Quartz bridge on your Mac, then check OS Cursor in the top bar. Zero video ever leaves your machine; only (x, y, click) coordinates go over localhost.</p>
+        <h2>Paste Your Own Text</h2>
+        <p>Use the Load Clipboard action on the right to pull any article, spec, or notes from your clipboard directly into this hands-free reader, or dictate notes hands-free with the Mic Dictate button.</p>
+        <h2>Why Calibration + Posture Both Matter</h2>
+        <p>The 13-dot calibration maps your binocular iris rays into physical screen coordinates using your measured display width (Scale ruler) and real window screenX/screenY position. The 3-second amber lean sweep teaches the solver how your gaze ray shifts when you lean forward, lean back, or change chair height.</p>
+      </div>
+    </div>
+    <div class="pane">
+      <div class="pane-head">
+        <span>HANDS-FREE ACTION DECK · stare + Space / wink / dwell</span>
+        <span id="deckStatus">ready</span>
+      </div>
+      <div class="actionGrid">
+        <button class="gazeBtn" data-action="scrollUp"><span>Scroll Up</span><small>jump up 220px</small><div class="dwellBar"></div></button>
+        <button class="gazeBtn" data-action="scrollDown"><span>Scroll Down</span><small>jump down 220px</small><div class="dwellBar"></div></button>
+        <button class="gazeBtn" data-action="speak"><span>Read Aloud</span><small>toggle TTS speech</small><div class="dwellBar"></div></button>
+        <button class="gazeBtn" data-action="dictate"><span>Voice Dictate</span><small>hands-free note</small><div class="dwellBar"></div></button>
+        <button class="gazeBtn" data-action="pasteDoc"><span>Load Clipboard</span><small>read copied text</small><div class="dwellBar"></div></button>
+        <button class="gazeBtn" data-action="copyNotes"><span>Copy Notes</span><small>save to clipboard</small><div class="dwellBar"></div></button>
+        <button class="gazeBtn" data-action="toggleDwell"><span>Toggle Dwell</span><small>650ms stare-click</small><div class="dwellBar"></div></button>
+        <button class="gazeBtn" data-action="recal"><span>Recalibrate</span><small>13-dot + lean</small><div class="dwellBar"></div></button>
+      </div>
+      <textarea id="noteBox" placeholder="Hands-free notes / voice dictation appear here…"></textarea>
+      <div id="bridgeStatus">
+        <b>macOS Real Cursor Bridge:</b> <span id="bridgeState">disconnected</span><br>
+        Run locally on Mac: <code>curl -sS https://gaze.customer0.dev/bridge.py | python3</code> then toggle <b>OS Cursor</b>.
+      </div>
+    </div>
+  </div>
+  <div id="calDot"></div>
   <div id="calPrompt"></div><div id="raw" hidden></div><div id="quality" role="status" hidden></div>
   <textarea id="fallback" aria-label="Copy manually then press Escape" readonly hidden></textarea>
   <div id="reticle"></div>
@@ -563,7 +665,7 @@ let empIdx = 0, empResults = [], empiricalReport = null;
 function startEmpiricalMeasure() {
   if (!running || !model) return;
   stage = 'measure'; empIdx = 0; empResults = []; samples = []; since = performance.now();
-  targets.forEach(el => el.style.display = 'none');
+  $('workspace')?.classList.remove('active');
   raw.hidden = true; reticle.style.display = 'none';
   document.body.classList.add('calibrating');
   calDot.style.display = calRing.style.display = calPrompt.style.display = 'block';
@@ -597,7 +699,7 @@ function finishEmpiricalMeasure() {
   quality.hidden = false;
   quality.style.color = s1State.lastVerdict.severity === 'good' ? '#4ade80' : '#fbbf24';
   quality.textContent = '5-pt Empirical: ' + fmt(empiricalReport.rmseMm, 1) + ' mm (' + fmt(rmsPx, 0) + ' px / ~' + fmt(rmsDeg, 2) + '°) · bias (' + fmt(biasXMm, 1) + ', ' + fmt(biasYMm, 1) + ') mm · ' + s1State.lastVerdict.verdict;
-  targets.forEach(el => el.style.display = 'flex');
+  $('workspace')?.classList.add('active');
   showPanel(true);
 }
 
@@ -609,16 +711,70 @@ let landmarker, running=false, paused=false, model=null, report=null, lastFeat=n
 let hits=0, targets=[], filter=new LiveGazeFilter(), wink=new WinkClick(), history3=[], frames=[], lastGood=-Infinity;
 let geometry, stage='idle', index=0, since=0, samples=[], anchors=[], sweep=[], blockedUntil=0, lostCount=0;
 const pts=[[.5,.5],[.27,.29],[.08,.10],[.50,.10],[.92,.10],[.73,.29],[.92,.50],[.92,.90],[.73,.71],[.50,.90],[.08,.90],[.27,.71],[.08,.50]];
-function spawnTargets() {
-  document.querySelectorAll(".target").forEach(e => e.remove()); targets = [];
-  [[0.20,0.28,72],[0.50,0.26,60],[0.80,0.28,52],[0.24,0.68,44],[0.52,0.64,36],[0.76,0.68,28]].forEach(([nx,ny,sz]) => {
-    const el = document.createElement("div"); el.className = "target";
-    el.style.left = (nx*100)+"%"; el.style.top = (ny*100)+"%"; el.style.width = sz+"px"; el.style.height = sz+"px";
-    el.innerHTML = '<span>' + sz + 'px</span><svg class="dwellSvg" viewBox="0 0 100 100"><circle cx="50" cy="50" r="46" fill="none" stroke="#4ade80" stroke-width="5" stroke-linecap="round" stroke-dasharray="289" stroke-dashoffset="289" transform="rotate(-90 50 50)"/></svg>';
-    el.onclick = () => confirmTarget(el); document.body.appendChild(el); targets.push(el);
-  });
+let bridgeWs = null, speechRec = null, speaking = false;
+function connectOsBridge(on) {
+  const st = $('bridgeState');
+  if (!on) { try { bridgeWs?.close(); } catch {} bridgeWs = null; if (st) st.textContent = 'disconnected'; return; }
+  if (st) st.textContent = 'connecting ws://127.0.0.1:8788…';
+  try {
+    bridgeWs = new WebSocket('ws://127.0.0.1:8788');
+    bridgeWs.onopen = () => { if (st) st.textContent = 'LIVE — driving macOS cursor'; };
+    bridgeWs.onclose = () => { if (st) st.textContent = 'disconnected (run bridge.py locally)'; bridgeWs = null; };
+    bridgeWs.onerror = () => { if (st) st.textContent = 'bridge not running on localhost:8788'; };
+  } catch { if (st) st.textContent = 'connection blocked'; }
 }
-function triggerHit(el) { hits++; sHits.textContent = String(hits); el.classList.add("hit"); setTimeout(() => el.classList.remove("hit"), 220); }
+function sendOsCursor(x, y, click = false) {
+  if (!bridgeWs || bridgeWs.readyState !== 1) return;
+  const sx = Math.round((window.screenX || 0) + x);
+  const sy = Math.round((window.screenY || 0) + (document.fullscreenElement ? 0 : Math.max(0, outerHeight - innerHeight)) + y);
+  bridgeWs.send(JSON.stringify({ x: sx, y: sy, click }));
+}
+if ($('osBridge')) $('osBridge').onchange = (e) => connectOsBridge(e.target.checked);
+
+function runWorkspaceAction(action) {
+  const reader = $('readerScroll'), note = $('noteBox'), status = $('deckStatus');
+  if (action === 'scrollUp' && reader) { reader.scrollBy({ top: -220, behavior: 'smooth' }); if (status) status.textContent = 'scrolled up'; }
+  else if (action === 'scrollDown' && reader) { reader.scrollBy({ top: 220, behavior: 'smooth' }); if (status) status.textContent = 'scrolled down'; }
+  else if (action === 'speak') {
+    if (!window.speechSynthesis) { if (status) status.textContent = 'TTS unavailable'; return; }
+    if (speaking) { speechSynthesis.cancel(); speaking = false; if (status) status.textContent = 'speech stopped'; }
+    else {
+      const u = new SpeechSynthesisUtterance(reader?.innerText?.slice(0, 1200) || 'Ready.');
+      u.onend = () => { speaking = false; if (status) status.textContent = 'speech done'; };
+      speaking = true; speechSynthesis.speak(u); if (status) status.textContent = 'reading aloud…';
+    }
+  } else if (action === 'dictate') {
+    const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SR) { if (status) status.textContent = 'Web Speech API unavailable'; return; }
+    if (speechRec) { speechRec.stop(); speechRec = null; if (status) status.textContent = 'dictation stopped'; return; }
+    speechRec = new SR(); speechRec.continuous = false; speechRec.interimResults = false;
+    speechRec.onresult = (ev) => {
+      const txt = ev.results?.[0]?.[0]?.transcript || '';
+      if (note && txt) note.value = (note.value ? note.value + '\n' : '') + txt;
+      if (status) status.textContent = 'dictated: ' + txt.slice(0, 28);
+    };
+    speechRec.onend = () => { speechRec = null; };
+    speechRec.start(); if (status) status.textContent = 'listening… speak now';
+  } else if (action === 'pasteDoc') {
+    navigator.clipboard?.readText().then(txt => {
+      if (txt && reader) { reader.innerHTML = '<h2>Clipboard Document</h2>' + txt.split(/\n\n+/).map(p => '<p>' + p.replace(/</g, '&lt;') + '</p>').join(''); if (status) status.textContent = 'loaded clipboard'; }
+    }).catch(() => { if (status) status.textContent = 'clipboard permission needed'; });
+  } else if (action === 'copyNotes') {
+    navigator.clipboard?.writeText(note?.value || '').then(() => { if (status) status.textContent = 'notes copied'; }).catch(() => {});
+  } else if (action === 'toggleDwell') {
+    if ($('dwell')) { $('dwell').checked = !$('dwell').checked; if (status) status.textContent = 'dwell: ' + ($('dwell').checked ? 'ON' : 'OFF'); }
+  } else if (action === 'recal') {
+    startCalibration();
+  }
+}
+
+function spawnTargets() {
+  const ws = $('workspace');
+  if (ws) ws.classList.add('active');
+  targets = Array.from(document.querySelectorAll('.gazeBtn'));
+  targets.forEach(el => { el.onclick = () => confirmTarget(el); });
+}
+function triggerHit(el) { hits++; sHits.textContent = String(hits); el.classList.add("hit"); setTimeout(() => el.classList.remove("hit"), 220); if (el.dataset?.action) runWorkspaceAction(el.dataset.action); }
 function confirmTarget(el) {
   if (!el) return;
   if (lastFeat && model) {
@@ -631,8 +787,9 @@ function confirmTarget(el) {
 function fireClickAt(x, y) {
   reticle.classList.add("clickFlash");
   setTimeout(() => reticle.classList.remove("clickFlash"), 180);
-  const direct = document.elementFromPoint(x, y);
-  const el = direct?.classList.contains("target") ? direct : ($('magnet')?.checked ? intentFocusEl : null);
+  sendOsCursor(x, y, true);
+  const direct = document.elementFromPoint(x, y)?.closest?.('.gazeBtn');
+  const el = direct || ($('magnet')?.checked ? intentFocusEl : null);
   if (el) confirmTarget(el);
 }
 const raw=$('raw'), panel=$('camWrap'), quality=$('quality'), mesh=$('mesh'), map=$('map'), widthInput=$('widthCm');
@@ -686,7 +843,7 @@ function startCalibration() {
   geometry=computeGeometry();
   paused=false;dropPointer(); model=report=null; quality.hidden=map.hidden=true;
   frames=[];anchors=[];sweep=[];index=0;blockedUntil=0;lostCount=0;empiricalReport=null;resetS1();if($('btnMeasure'))$('btnMeasure').disabled=true;
-  $('welcome')?.remove(); targets.forEach(el=>el.remove());targets=[];
+  $('welcome')?.remove(); $('workspace')?.classList.remove('active'); targets=[];
   document.body.classList.add('calibrating'); calDot.style.display=calRing.style.display=calPrompt.style.display='block';
   positionPoint();
 }
@@ -915,12 +1072,26 @@ function loop(){
   targets.forEach(el => {
     const isFocused = el === intentFocusEl;
     el.classList.toggle('focused', isFocused);
-    const arc = el.querySelector?.('circle');
-    if (arc) {
+    const bar = el.querySelector?.('.dwellBar');
+    if (bar) {
       const frac = (dwellOn && isFocused && el === dwellTargetEl && now >= dwellCooldownUntil) ? clamp((now - dwellStartMs) / 650, 0, 1) : 0;
-      arc.style.strokeDashoffset = String(289 * (1 - frac));
+      bar.style.width = (frac * 100).toFixed(1) + '%';
     }
   });
+  // Hands-free Gaze Auto-Scroll inside the reader pane
+  const reader = $('readerScroll');
+  if (reader && $('workspace')?.classList.contains('active') && out.state !== 'clutch') {
+    const rb = reader.getBoundingClientRect();
+    if (fx >= rb.left && fx <= rb.right && fy >= rb.top && fy <= rb.bottom) {
+      const relY = (fy - rb.top) / Math.max(1, rb.height);
+      if (relY > 0.78) { reader.scrollTop += 4.5; if ($('scrollState')) $('scrollState').textContent = 'scroll: down ↓'; }
+      else if (relY < 0.18) { reader.scrollTop -= 4.5; if ($('scrollState')) $('scrollState').textContent = 'scroll: up ↑'; }
+      else { if ($('scrollState')) $('scrollState').textContent = 'scroll: reading'; }
+    } else {
+      if ($('scrollState')) $('scrollState').textContent = 'scroll: idle';
+    }
+  }
+  sendOsCursor(fx, fy, false);
   diagnose(res,f,'',r);
 }
 // --- S0 Physical Scale Ruler wiring ---
@@ -995,8 +1166,12 @@ export default {
         url: "https://gaze.customer0.dev/",
         spore: "https://spore.customer0.dev/acoyfellow/astra-gaze",
         github: "https://github.com/acoyfellow/astra-gaze",
-        version: "0.6.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
+        version: "0.7.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
       }, null, 2), { headers: { ...cors, "content-type": "application/json; charset=utf-8" } });
+    }
+
+    if (url.pathname === "/bridge.py") {
+      return new Response("#!/usr/bin/env python3\n# Local macOS CGEvent cursor bridge for https://gaze.customer0.dev/\n# Moves & clicks your real macOS cursor from localhost WebSocket (ws://127.0.0.1:8788).\n# Requires macOS Accessibility permission for your terminal + python3 (uses stdlib + macOS Quartz).\nimport asyncio, base64, hashlib, json, struct\nimport Quartz\n\ndef move_cursor(x, y):\n    ev = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventMouseMoved, (x, y), Quartz.kCGMouseButtonLeft)\n    Quartz.CGEventPost(Quartz.kCGHIDEventTap, ev)\n\ndef click_cursor(x, y):\n    down = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseDown, (x, y), Quartz.kCGMouseButtonLeft)\n    up = Quartz.CGEventCreateMouseEvent(None, Quartz.kCGEventLeftMouseUp, (x, y), Quartz.kCGMouseButtonLeft)\n    Quartz.CGEventPost(Quartz.kCGHIDEventTap, down)\n    Quartz.CGEventPost(Quartz.kCGHIDEventTap, up)\n\nasync def handle(reader, writer):\n    req = (await reader.read(4096)).decode(\"utf-8\", \"ignore\")\n    key = next((l.split(\":\", 1)[1].strip() for l in req.splitlines() if l.lower().startswith(\"sec-websocket-key:\")), \"\")\n    if not key:\n        writer.close(); return\n    accept = base64.b64encode(hashlib.sha1((key + \"258EAFA5-E914-47DA-95CA-C5AB0DC85B11\").encode()).digest()).decode()\n    writer.write(f\"HTTP/1.1 101 Switching Protocols\\r\\nUpgrade: websocket\\r\\nConnection: Upgrade\\r\\nSec-WebSocket-Accept: {accept}\\r\\n\\r\\n\".encode())\n    await writer.drain()\n    print(\"[astra-gaze] browser connected — driving macOS cursor (Ctrl+C to stop)\")\n    try:\n        while True:\n            hdr = await reader.readexactly(2)\n            length = hdr[1] & 127\n            if length == 126: length = struct.unpack(\"!H\", await reader.readexactly(2))[0]\n            elif length == 127: length = struct.unpack(\"!Q\", await reader.readexactly(8))[0]\n            mask = await reader.readexactly(4)\n            data = bytes(b ^ mask[i % 4] for i, b in enumerate(await reader.readexactly(length)))\n            if (hdr[0] & 0x0f) == 8: break\n            msg = json.loads(data.decode(\"utf-8\", \"ignore\"))\n            if msg.get(\"click\"): click_cursor(msg[\"x\"], msg[\"y\"])\n            else: move_cursor(msg[\"x\"], msg[\"y\"])\n    except Exception:\n        pass\n    finally:\n        writer.close()\n\nasync def main():\n    srv = await asyncio.start_server(handle, \"127.0.0.1\", 8788)\n    print(\"[astra-gaze] macOS CGEvent bridge listening on ws://127.0.0.1:8788\")\n    async with srv: await srv.serve_forever()\n\nasyncio.run(main())\n", { headers: { ...cors, "content-type": "text/plain; charset=utf-8" } });
     }
 
     if (url.pathname === "/llms.txt") {
@@ -1028,13 +1203,13 @@ export default {
       const body = await request.json().catch(() => ({}));
       const id = body.id ?? null;
       if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.6.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.7.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/list") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "gaze_status", description: "Return astra-gaze live status and 32-seed benchmark gate metrics", inputSchema: { type: "object", properties: {} } }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/call") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.6.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.7.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }), { headers: { ...cors, "content-type": "application/json" } });
     }
