@@ -1,9 +1,9 @@
-# astra-gaze
+# gaze
 
 Zero-hardware webcam eye pointer with 3D metric IPD depth, head-height compensation, I-VT saccade bypass, One-Euro angular filtering, fixation lock, unilateral wink click, and 1-px clutch fine-aim.
 
 - Live app: https://gaze.customer0.dev/
-- Canonical Spore: https://spore.customer0.dev/acoyfellow/astra-gaze
+- Canonical Spore: https://spore.customer0.dev/acoyfellow/gaze
 - Status: https://gaze.customer0.dev/status.json
 - Agent index: https://gaze.customer0.dev/llms.txt
 - MCP endpoint: https://gaze.customer0.dev/mcp

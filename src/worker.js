@@ -16,15 +16,15 @@ const BENCH = {
   passed: true
 };
 
-const LLMS_TXT = `# astra-gaze
+const LLMS_TXT = `# gaze
 > v5 local webcam pointer: S0 in-browser physical scale ruler (card/iPhone), 5-dot empirical mm/px/deg accuracy meter, 2-depth parallax lean-drift diagnostic, and S1 grounded online click adapter + /api/diagnose. Automatic 13-anchor calibration and center head sweep, robust eye rays and leave-one-location-out validation. Distance, height and angles are approximate. No camera upload.
 
 - Live app: https://gaze.customer0.dev/
-- Canonical Spore: https://spore.customer0.dev/acoyfellow/astra-gaze
-- GitHub: https://github.com/acoyfellow/astra-gaze
+- Canonical Spore: https://spore.customer0.dev/acoyfellow/gaze
+- GitHub: https://github.com/acoyfellow/gaze
 - Status: https://gaze.customer0.dev/status.json
 - MCP: https://gaze.customer0.dev/mcp
-- Domain entry: https://spore.customer0.dev/acoyfellow/astra-gaze/src/domain/index.js
+- Domain entry: https://spore.customer0.dev/acoyfellow/gaze/src/domain/index.js
 
 ## Separate domain simulator, NOT webcam or browser accuracy (proof/gate.sh)
 - maxSeedDegRmse: 0.1612 deg (< 0.5 deg)
@@ -1162,10 +1162,10 @@ export default {
     if (url.pathname === "/status.json" || url.pathname === "/eval.json") {
       return new Response(JSON.stringify({
         ok: true,
-        name: "astra-gaze",
+        name: "gaze",
         url: "https://gaze.customer0.dev/",
-        spore: "https://spore.customer0.dev/acoyfellow/astra-gaze",
-        github: "https://github.com/acoyfellow/astra-gaze",
+        spore: "https://spore.customer0.dev/acoyfellow/gaze",
+        github: "https://github.com/acoyfellow/gaze",
         version: "0.7.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
       }, null, 2), { headers: { ...cors, "content-type": "application/json; charset=utf-8" } });
     }
@@ -1203,13 +1203,13 @@ export default {
       const body = await request.json().catch(() => ({}));
       const id = body.id ?? null;
       if (body.method === "initialize") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "astra-gaze", version: "0.7.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { protocolVersion: "2024-11-05", serverInfo: { name: "gaze", version: "0.7.0" }, capabilities: { tools: {} } } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/list") {
         return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { tools: [{ name: "gaze_status", description: "Return astra-gaze live status and 32-seed benchmark gate metrics", inputSchema: { type: "object", properties: {} } }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       if (body.method === "tools/call") {
-        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/astra-gaze", version: "0.7.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
+        return new Response(JSON.stringify({ jsonrpc: "2.0", id, result: { content: [{ type: "text", text: JSON.stringify({ url: "https://gaze.customer0.dev/", spore: "https://spore.customer0.dev/acoyfellow/gaze", version: "0.7.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH }, null, 2) }] } }), { headers: { ...cors, "content-type": "application/json" } });
       }
       return new Response(JSON.stringify({ jsonrpc: "2.0", id, error: { code: -32601, message: "Method not found" } }), { headers: { ...cors, "content-type": "application/json" } });
     }
