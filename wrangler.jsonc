@@ -1,0 +1,8 @@
+{
+  "name": "astra-gaze",
+  "main": "src/worker.js",
+  "compatibility_date": "2026-04-01",
+  "routes": [
+    { "pattern": "gaze.customer0.dev", "custom_domain": true }
+  ]
+}

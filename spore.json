@@ -1,0 +1,6 @@
+{
+  "name": "astra-gaze",
+  "runtime": "linux-do",
+  "image": "blank",
+  "zeroContainers": true
+}
