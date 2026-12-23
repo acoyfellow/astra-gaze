@@ -1226,6 +1226,35 @@ export default {
       });
     }
 
+
+    if (url.pathname === "/api/scope/model" && request.method === "POST") {
+      if (!env?.DATASETS) {
+        return new Response(JSON.stringify({ ok: false, error: "DATASETS R2 binding missing" }), { status: 500, headers: { ...cors, "content-type": "application/json" } });
+      }
+      const text = await request.text();
+      let parsed;
+      try { parsed = JSON.parse(text); } catch {
+        return new Response(JSON.stringify({ ok: false, error: "invalid json" }), { status: 400, headers: { ...cors, "content-type": "application/json" } });
+      }
+      await env.DATASETS.put("models/personal-latest.json", text, { httpMetadata: { contentType: "application/json" } });
+      return new Response(JSON.stringify({ ok: true, samples: parsed.samples || null, bytes: text.length, loocv: parsed.loocv || null }, null, 2), {
+        headers: { ...cors, "content-type": "application/json; charset=utf-8" }
+      });
+    }
+
+    if (url.pathname === "/api/scope/model" && request.method === "GET") {
+      if (!env?.DATASETS) {
+        return new Response(JSON.stringify({ ok: false, error: "DATASETS R2 binding missing" }), { status: 500, headers: { ...cors, "content-type": "application/json" } });
+      }
+      const obj = await env.DATASETS.get("models/personal-latest.json");
+      if (!obj) {
+        return new Response(JSON.stringify({ ok: false, error: "no trained model published yet" }), { status: 404, headers: { ...cors, "content-type": "application/json", "cache-control": "no-store" } });
+      }
+      return new Response(obj.body, {
+        headers: { ...cors, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+      });
+    }
+
     if (url.pathname === "/api/scope/list" && request.method === "GET") {
       if (!env?.DATASETS) {
         return new Response(JSON.stringify({ ok: false, error: "DATASETS R2 binding missing" }), { status: 500, headers: { ...cors, "content-type": "application/json" } });

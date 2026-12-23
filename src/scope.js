@@ -91,6 +91,12 @@ export const SCOPE_HTML = `<!doctype html>
     border: 2px solid var(--good); background: rgba(74, 222, 128, 0.28);
     transform: translate(-50%, -50%); pointer-events: none; z-index: 99; display: none;
   }
+  #personalDot {
+    position: fixed; width: 18px; height: 18px; border-radius: 50%;
+    border: 2px solid var(--cyan); background: rgba(56, 189, 248, 0.25);
+    transform: translate(-50%, -50%); pointer-events: none; z-index: 98; display: none;
+    transition: left 40ms linear, top 40ms linear;
+  }
   #target::after {
     content: ""; position: absolute; left: 50%; top: 50%; width: 5px; height: 5px;
     border-radius: 50%; background: #fff; transform: translate(-50%, -50%);
@@ -141,9 +147,12 @@ export const SCOPE_HTML = `<!doctype html>
 </div>
 
 <div id="target"></div>
+<div id="personalDot"></div>
 <video id="vid" playsinline muted></video>
 <canvas id="rawL" class="hidden" width="128" height="64"></canvas>
 <canvas id="rawR" class="hidden" width="128" height="64"></canvas>
+<canvas id="tinyL" class="hidden" width="32" height="16"></canvas>
+<canvas id="tinyR" class="hidden" width="32" height="16"></canvas>
 
 <script type="module">
 const $ = (id) => document.getElementById(id);
@@ -153,6 +162,73 @@ const rawR = $("rawR"), ctxRawR = rawR.getContext("2d", { willReadFrequently: tr
 const cLeft = $("cLeft"), ctxL = cLeft.getContext("2d");
 const cRight = $("cRight"), ctxR = cRight.getContext("2d");
 const targetEl = $("target");
+const personalDot = $("personalDot");
+const tinyL = $("tinyL"), ctxTinyL = tinyL.getContext("2d", { willReadFrequently: true });
+const tinyR = $("tinyR"), ctxTinyR = tinyR.getContext("2d", { willReadFrequently: true });
+let personalModel = null;
+let smoothPred = null;
+
+async function loadPersonalModel() {
+  try {
+    const res = await fetch("/api/scope/model", { cache: "no-store" });
+    if (!res.ok) return;
+    const m = await res.json();
+    if (m && Array.isArray(m.wx) && Array.isArray(m.wy) && Array.isArray(m.mu)) {
+      personalModel = m;
+      $("sendStatus").textContent = "Model live (" + m.samples + "n · " + (m.loocv?.cropRidgeMeanPx ?? "?") + "px)";
+    }
+  } catch {}
+}
+loadPersonalModel();
+
+function extractTinyGray(srcCanvas, dstCtx) {
+  dstCtx.drawImage(srcCanvas, 0, 0, 32, 16);
+  const d = dstCtx.getImageData(0, 0, 32, 16).data;
+  const out = new Float32Array(512);
+  let mean = 0;
+  for (let i = 0, p = 0; i < 512; i++, p += 4) {
+    const v = (0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2]) / 255;
+    out[i] = v; mean += v;
+  }
+  mean /= 512;
+  let sd = 0;
+  for (let i = 0; i < 512; i++) sd += (out[i] - mean) ** 2;
+  sd = Math.sqrt(sd / 512) + 1e-5;
+  for (let i = 0; i < 512; i++) out[i] = (out[i] - mean) / sd;
+  return out;
+}
+
+function predictPersonal(frame) {
+  if (!personalModel) return null;
+  const gl = extractTinyGray(rawL, ctxTinyL);
+  const gr = extractTinyGray(rawR, ctxTinyR);
+  const geo = [
+    frame.left.mp.x, frame.left.mp.y,
+    frame.right.mp.x, frame.right.mp.y,
+    frame.left.box[0], frame.left.box[1], frame.left.box[2],
+    frame.right.box[0], frame.right.box[1], frame.right.box[2],
+  ];
+  const { mu, sd, wx, wy, vw, vh } = personalModel;
+  let px = wx[wx.length - 1], py = wy[wy.length - 1];
+  for (let i = 0; i < 512; i++) {
+    const kL = i * 2, kR = i * 2 + 1;
+    const vL = (gl[i] - mu[kL]) / sd[kL];
+    const vR = (gr[i] - mu[kR]) / sd[kR];
+    px += vL * wx[kL] + vR * wx[kR];
+    py += vL * wy[kL] + vR * wy[kR];
+  }
+  for (let j = 0; j < 10; j++) {
+    const k = 1024 + j;
+    const v = (geo[j] * 1.5 - mu[k]) / sd[k];
+    px += v * wx[k];
+    py += v * wy[k];
+  }
+  const sx = Math.max(0, Math.min(window.innerWidth, px * (window.innerWidth / (vw || window.innerWidth))));
+  const sy = Math.max(0, Math.min(window.innerHeight, py * (window.innerHeight / (vh || window.innerHeight))));
+  if (!smoothPred) smoothPred = { x: sx, y: sy };
+  else { smoothPred.x += 0.35 * (sx - smoothPred.x); smoothPred.y += 0.35 * (sy - smoothPred.y); }
+  return smoothPred;
+}
 
 const W = 128, H = 64;
 let landmarker = null;
@@ -348,6 +424,14 @@ function loop() {
         left: { iris: lRes.iris, glint: lRes.glint, mp: lBox.mpLocal, box: [lBox.sx, lBox.sy, lBox.sw, lBox.sh] },
         right: { iris: rRes.iris, glint: rRes.glint, mp: rBox.mpLocal, box: [rBox.sx, rBox.sy, rBox.sw, rBox.sh] },
       };
+      if (personalModel) {
+        const pred = predictPersonal(lastFrame);
+        if (pred) {
+          personalDot.style.display = "block";
+          personalDot.style.left = pred.x.toFixed(1) + "px";
+          personalDot.style.top = pred.y.toFixed(1) + "px";
+        }
+      }
     }
   }
   requestAnimationFrame(loop);
