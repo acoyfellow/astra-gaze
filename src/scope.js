@@ -75,7 +75,7 @@ export const SCOPE_HTML = `<!doctype html>
     background: rgba(10, 10, 10, 0.94); border-top: 1px solid var(--line);
     backdrop-filter: blur(10px);
     padding: 10px 12px calc(10px + env(safe-area-inset-bottom));
-    display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px;
+    display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 6px;
   }
   .dock button {
     background: #141413; color: var(--fg); border: 1px solid #2e2e2b;
@@ -128,6 +128,7 @@ export const SCOPE_HTML = `<!doctype html>
     <span><i class="dot" style="background:var(--cyan)"></i>Subpixel iris</span>
     <span><i class="dot" style="background:var(--amber)"></i>Corneal glint (r≤9px)</span>
     <span><i class="dot" style="background:var(--mag)"></i>MediaPipe iris</span>
+    <span id="sendStatus" style="color:var(--good);margin-left:auto"></span>
   </div>
 </main>
 
@@ -135,6 +136,7 @@ export const SCOPE_HTML = `<!doctype html>
   <button id="btnStart" class="primary">Start Cam</button>
   <button id="btnTarget" disabled>Target: Off</button>
   <button id="btnSnap" disabled>Snap (0)</button>
+  <button id="btnSend" disabled>Send</button>
   <button id="btnExport" disabled>Export</button>
 </div>
 
@@ -310,6 +312,7 @@ function captureSample(screenX, screenY) {
     rightCropPng: rawR.toDataURL("image/png"),
   });
   $("btnSnap").textContent = "Snap (" + samples.length + ")";
+  $("btnSend").disabled = false;
   $("btnExport").disabled = false;
   if (targetOn) moveTarget();
 }
@@ -404,6 +407,34 @@ window.addEventListener("keydown", (e) => {
     captureSample(targetPos.x * window.innerWidth, targetPos.y * window.innerHeight);
   }
 });
+
+
+$("btnSend").onclick = async () => {
+  if (!samples.length) return;
+  const btn = $("btnSend");
+  const st = $("sendStatus");
+  btn.disabled = true;
+  btn.textContent = "Sending…";
+  st.textContent = "";
+  try {
+    const body = samples.map((s) => JSON.stringify(s)).join("\n") + "\n";
+    const res = await fetch("/api/scope/upload", {
+      method: "POST",
+      headers: { "content-type": "application/x-ndjson" },
+      body,
+    });
+    const out = await res.json();
+    if (!res.ok || !out.ok) throw new Error(out.error || ("HTTP " + res.status));
+    btn.textContent = "Sent " + out.count + " ✓";
+    btn.className = "active";
+    st.textContent = "Uploaded " + out.count + " samples (" + Math.round(out.bytes / 1024) + " KB) → trainer ready";
+  } catch (err) {
+    btn.textContent = "Retry";
+    st.textContent = "Upload failed: " + (err?.message || err);
+  } finally {
+    btn.disabled = false;
+  }
+};
 
 $("btnExport").onclick = () => {
   const blob = new Blob([samples.map((s) => JSON.stringify(s)).join("\\n") + "\\n"], { type: "application/x-ndjson" });

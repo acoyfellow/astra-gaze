@@ -1155,7 +1155,7 @@ window.addEventListener('blur',()=>{dropPointer();if(stage!=='idle')positionPoin
 </html>`;
 
 export default {
-  async fetch(request) {
+  async fetch(request, env) {
     const url = new URL(request.url);
     const cors = { "access-control-allow-origin": "*", "access-control-allow-methods": "GET, POST, OPTIONS", "access-control-allow-headers": "content-type" };
     if (request.method === "OPTIONS") return new Response(null, { status: 204, headers: cors });
@@ -1169,6 +1169,74 @@ export default {
         github: "https://github.com/acoyfellow/gaze",
         version: "0.7.0", benchScope: "domain simulation only; not webcam accuracy", bench: BENCH
       }, null, 2), { headers: { ...cors, "content-type": "application/json; charset=utf-8" } });
+    }
+
+
+    if (url.pathname === "/api/scope/upload" && request.method === "POST") {
+      if (!env?.DATASETS) {
+        return new Response(JSON.stringify({ ok: false, error: "DATASETS R2 binding missing" }), { status: 500, headers: { ...cors, "content-type": "application/json" } });
+      }
+      const body = await request.text();
+      const lines = body.split(/\r?\n/).map(l => l.trim()).filter(Boolean);
+      if (!lines.length) {
+        return new Response(JSON.stringify({ ok: false, error: "empty jsonl" }), { status: 400, headers: { ...cors, "content-type": "application/json" } });
+      }
+      let first = {};
+      try { first = JSON.parse(lines[0]); } catch {}
+      const ts = new Date().toISOString().replace(/[:.]/g, "-");
+      const key = "datasets/scope-" + ts + "-" + lines.length + "n.jsonl";
+      const payload = lines.join("\n") + "\n";
+      await env.DATASETS.put(key, payload, { httpMetadata: { contentType: "application/x-ndjson" } });
+      const meta = {
+        key,
+        count: lines.length,
+        bytes: payload.length,
+        uploadedAt: new Date().toISOString(),
+        vw: first.vw || null,
+        vh: first.vh || null,
+        sensor: first.sensor || null
+      };
+      await env.DATASETS.put("datasets/latest.json", JSON.stringify(meta, null, 2), { httpMetadata: { contentType: "application/json" } });
+      return new Response(JSON.stringify({ ok: true, ...meta, pullUrl: "https://gaze.customer0.dev/api/scope/latest" }, null, 2), {
+        headers: { ...cors, "content-type": "application/json; charset=utf-8" }
+      });
+    }
+
+    if (url.pathname === "/api/scope/latest" && request.method === "GET") {
+      if (!env?.DATASETS) {
+        return new Response(JSON.stringify({ ok: false, error: "DATASETS R2 binding missing" }), { status: 500, headers: { ...cors, "content-type": "application/json" } });
+      }
+      const metaObj = await env.DATASETS.get("datasets/latest.json");
+      if (!metaObj) {
+        return new Response(JSON.stringify({ ok: false, error: "no dataset uploaded yet" }), { status: 404, headers: { ...cors, "content-type": "application/json" } });
+      }
+      const meta = await metaObj.json();
+      const dataObj = await env.DATASETS.get(meta.key);
+      if (!dataObj) {
+        return new Response(JSON.stringify({ ok: false, error: "dataset object missing" }), { status: 404, headers: { ...cors, "content-type": "application/json" } });
+      }
+      return new Response(dataObj.body, {
+        headers: {
+          ...cors,
+          "content-type": "application/x-ndjson; charset=utf-8",
+          "x-dataset-key": meta.key,
+          "x-dataset-count": String(meta.count),
+          "cache-control": "no-store"
+        }
+      });
+    }
+
+    if (url.pathname === "/api/scope/list" && request.method === "GET") {
+      if (!env?.DATASETS) {
+        return new Response(JSON.stringify({ ok: false, error: "DATASETS R2 binding missing" }), { status: 500, headers: { ...cors, "content-type": "application/json" } });
+      }
+      const metaObj = await env.DATASETS.get("datasets/latest.json");
+      const latest = metaObj ? await metaObj.json().catch(() => null) : null;
+      const listed = await env.DATASETS.list({ prefix: "datasets/scope-", limit: 30 });
+      const items = (listed.objects || []).map(o => ({ key: o.key, bytes: o.size, uploaded: o.uploaded })).reverse();
+      return new Response(JSON.stringify({ ok: true, latest, items }, null, 2), {
+        headers: { ...cors, "content-type": "application/json; charset=utf-8", "cache-control": "no-store" }
+      });
     }
 
     if (url.pathname === "/scope") {

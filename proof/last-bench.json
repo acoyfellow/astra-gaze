@@ -1,6 +1,6 @@
 {
   "schema": "astra-gaze.bench.v1",
-  "at": "2026-12-22T18:09:52.113Z",
+  "at": "2026-12-23T00:09:27.646Z",
   "node": "v22.23.4",
   "seeds": 32,
   "maxSeedDegRmse": 0.1612,
@@ -9,7 +9,7 @@
   "minValidCoverage": 0.9733,
   "saccadeStepPass": "150/150",
   "blinkFalseClicks": 0,
-  "computeP50Ms": 0.0011,
-  "computeP99Ms": 0.0044,
+  "computeP50Ms": 0.0016,
+  "computeP99Ms": 0.0049,
   "passed": true
 }
