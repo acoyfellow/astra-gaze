@@ -234,7 +234,13 @@ function predictPersonal(frame) {
       const sv = _sv[j];
       let d2 = 0;
       for (let k = 0; k < x.length; k++) { const diff = x[k] - sv[k]; d2 += diff * diff; }
-      const kv = Math.exp(-gamma * d2);
+      let kv;
+      if (personalModel.kernel === "matern32") {
+        const s = 1.7320508 * gamma * Math.sqrt(d2);
+        kv = (1 + s) * Math.exp(-s);
+      } else {
+        kv = Math.exp(-gamma * d2);
+      }
       px += kv * ax[j];
       py += kv * ay[j];
     }
