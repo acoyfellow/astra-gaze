@@ -1236,8 +1236,14 @@ export default {
       try { parsed = JSON.parse(text); } catch {
         return new Response(JSON.stringify({ ok: false, error: "invalid json" }), { status: 400, headers: { ...cors, "content-type": "application/json" } });
       }
+      const devParam = url.searchParams.get("device");
+      const device = (devParam === "desktop" || devParam === "mobile")
+        ? devParam
+        : ((parsed.vw && parsed.vh) ? (parsed.vw > parsed.vh ? "desktop" : "mobile") : "latest");
+      const key = "models/personal-" + device + ".json";
+      await env.DATASETS.put(key, text, { httpMetadata: { contentType: "application/json" } });
       await env.DATASETS.put("models/personal-latest.json", text, { httpMetadata: { contentType: "application/json" } });
-      return new Response(JSON.stringify({ ok: true, samples: parsed.samples || null, bytes: text.length, loocv: parsed.loocv || null }, null, 2), {
+      return new Response(JSON.stringify({ ok: true, device, key, samples: parsed.samples || null, bytes: text.length, loocv: parsed.loocv || null }, null, 2), {
         headers: { ...cors, "content-type": "application/json; charset=utf-8" }
       });
     }
@@ -1246,7 +1252,9 @@ export default {
       if (!env?.DATASETS) {
         return new Response(JSON.stringify({ ok: false, error: "DATASETS R2 binding missing" }), { status: 500, headers: { ...cors, "content-type": "application/json" } });
       }
-      const obj = await env.DATASETS.get("models/personal-latest.json");
+      const devParam = url.searchParams.get("device");
+      const key = (devParam === "desktop" || devParam === "mobile") ? ("models/personal-" + devParam + ".json") : "models/personal-latest.json";
+      const obj = (await env.DATASETS.get(key)) || (await env.DATASETS.get("models/personal-latest.json"));
       if (!obj) {
         return new Response(JSON.stringify({ ok: false, error: "no trained model published yet" }), { status: 404, headers: { ...cors, "content-type": "application/json", "cache-control": "no-store" } });
       }

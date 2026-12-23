@@ -175,14 +175,15 @@ const irisR = $("irisR"), ctxIrisR = irisR.getContext("2d", { willReadFrequently
 
 async function loadPersonalModel() {
   try {
-    const res = await fetch("/api/scope/model", { cache: "no-store" });
+    const dev = window.innerWidth > window.innerHeight ? "desktop" : "mobile";
+    const res = await fetch("/api/scope/model?device=" + dev, { cache: "no-store" });
     if (!res.ok) return;
     const m = await res.json();
     if (m && m.schema === "gaze.personal.eye-crop-rbf.v1" && Array.isArray(m.sv)) {
       m._sv = m.sv.map((row) => Float32Array.from(row));
       personalModel = m;
       const err = m.loocv?.rbfMedPx ?? m.loocv?.rbfMeanPx ?? "?";
-      $("sendStatus").textContent = "RBF live (" + m.samples + "n · " + err + "px med)";
+      $("sendStatus").textContent = dev + " live (" + m.samples + "n · " + err + "px med)";
     } else if (m && Array.isArray(m.wx) && Array.isArray(m.wy) && Array.isArray(m.mu)) {
       personalModel = m;
       $("sendStatus").textContent = "Model live (" + m.samples + "n · " + (m.loocv?.cropRidgeMeanPx ?? "?") + "px)";
