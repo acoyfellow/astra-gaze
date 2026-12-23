@@ -153,6 +153,8 @@ export const SCOPE_HTML = `<!doctype html>
 <canvas id="rawR" class="hidden" width="128" height="64"></canvas>
 <canvas id="tinyL" class="hidden" width="32" height="16"></canvas>
 <canvas id="tinyR" class="hidden" width="32" height="16"></canvas>
+<canvas id="irisL" class="hidden" width="24" height="14"></canvas>
+<canvas id="irisR" class="hidden" width="24" height="14"></canvas>
 
 <script type="module">
 const $ = (id) => document.getElementById(id);
@@ -168,12 +170,20 @@ const tinyR = $("tinyR"), ctxTinyR = tinyR.getContext("2d", { willReadFrequently
 let personalModel = null;
 let smoothPred = null;
 
+const irisL = $("irisL"), ctxIrisL = irisL.getContext("2d", { willReadFrequently: true });
+const irisR = $("irisR"), ctxIrisR = irisR.getContext("2d", { willReadFrequently: true });
+
 async function loadPersonalModel() {
   try {
     const res = await fetch("/api/scope/model", { cache: "no-store" });
     if (!res.ok) return;
     const m = await res.json();
-    if (m && Array.isArray(m.wx) && Array.isArray(m.wy) && Array.isArray(m.mu)) {
+    if (m && m.schema === "gaze.personal.eye-crop-rbf.v1" && Array.isArray(m.sv)) {
+      m._sv = m.sv.map((row) => Float32Array.from(row));
+      personalModel = m;
+      const err = m.loocv?.rbfMedPx ?? m.loocv?.rbfMeanPx ?? "?";
+      $("sendStatus").textContent = "RBF live (" + m.samples + "n · " + err + "px med)";
+    } else if (m && Array.isArray(m.wx) && Array.isArray(m.wy) && Array.isArray(m.mu)) {
       personalModel = m;
       $("sendStatus").textContent = "Model live (" + m.samples + "n · " + (m.loocv?.cropRidgeMeanPx ?? "?") + "px)";
     }
@@ -181,50 +191,80 @@ async function loadPersonalModel() {
 }
 loadPersonalModel();
 
-function extractTinyGray(srcCanvas, dstCtx) {
-  dstCtx.drawImage(srcCanvas, 0, 0, 32, 16);
-  const d = dstCtx.getImageData(0, 0, 32, 16).data;
-  const out = new Float32Array(512);
+function extractPatchGray(srcCanvas, dstCtx, sx, sy, sw, sh, dw, dh) {
+  dstCtx.drawImage(srcCanvas, sx, sy, sw, sh, 0, 0, dw, dh);
+  const d = dstCtx.getImageData(0, 0, dw, dh).data;
+  const n = dw * dh;
+  const out = new Float32Array(n);
   let mean = 0;
-  for (let i = 0, p = 0; i < 512; i++, p += 4) {
+  for (let i = 0, p = 0; i < n; i++, p += 4) {
     const v = (0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2]) / 255;
     out[i] = v; mean += v;
   }
-  mean /= 512;
+  mean /= n;
   let sd = 0;
-  for (let i = 0; i < 512; i++) sd += (out[i] - mean) ** 2;
-  sd = Math.sqrt(sd / 512) + 1e-5;
-  for (let i = 0; i < 512; i++) out[i] = (out[i] - mean) / sd;
+  for (let i = 0; i < n; i++) sd += (out[i] - mean) ** 2;
+  sd = Math.sqrt(sd / n) + 1e-6;
+  for (let i = 0; i < n; i++) out[i] = (out[i] - mean) / sd;
   return out;
 }
 
 function predictPersonal(frame) {
   if (!personalModel) return null;
-  const gl = extractTinyGray(rawL, ctxTinyL);
-  const gr = extractTinyGray(rawR, ctxTinyR);
-  const geo = [
-    frame.left.mp.x, frame.left.mp.y,
-    frame.right.mp.x, frame.right.mp.y,
-    frame.left.box[0], frame.left.box[1], frame.left.box[2],
-    frame.right.box[0], frame.right.box[1], frame.right.box[2],
-  ];
-  const { mu, sd, wx, wy, vw, vh } = personalModel;
-  let px = wx[wx.length - 1], py = wy[wy.length - 1];
-  for (let i = 0; i < 512; i++) {
-    const kL = i * 2, kR = i * 2 + 1;
-    const vL = (gl[i] - mu[kL]) / sd[kL];
-    const vR = (gr[i] - mu[kR]) / sd[kR];
-    px += vL * wx[kL] + vR * wx[kR];
-    py += vL * wy[kL] + vR * wy[kR];
+  let px = 0, py = 0;
+  const vw = personalModel.vw || window.innerWidth;
+  const vh = personalModel.vh || window.innerHeight;
+  if (personalModel.schema === "gaze.personal.eye-crop-rbf.v1") {
+    const lx = frame.left.mp.x, ly = frame.left.mp.y, rx = frame.right.mp.x, ry = frame.right.mp.y;
+    const bx1 = frame.left.box[0], by1 = frame.left.box[1], bw1 = frame.left.box[2];
+    const bx2 = frame.right.box[0], by2 = frame.right.box[1], bw2 = frame.right.box[2];
+    const mx = 0.5 * (lx + rx), my = 0.5 * (ly + ry);
+    const hx = 0.5 * (bx1 + bx2), hy = 0.5 * (by1 + by2);
+    const hs = 0.5 * (bw1 + bw2);
+    const roll = (by2 - by1) / (bx2 - bx1 + 1e-6);
+    const geo = [lx, ly, rx, ry, mx, my, hx, hy, hs, roll, mx * mx, my * my, mx * my, mx * hs, my * hs, mx * hx, my * hy];
+    const pl = extractPatchGray(rawL, ctxIrisL, 24, 10, 80, 44, 24, 14);
+    const pr = extractPatchGray(rawR, ctxIrisR, 24, 10, 80, 44, 24, 14);
+    const { mug, sdg, mup, sdp, pw, gamma, _sv, ax, ay } = personalModel;
+    const x = new Float32Array(17 + 672);
+    for (let i = 0; i < 17; i++) x[i] = (geo[i] - mug[i]) / sdg[i];
+    for (let i = 0; i < 336; i++) x[17 + i] = pw * (pl[i] - mup[i]) / sdp[i];
+    for (let i = 0; i < 336; i++) x[17 + 336 + i] = pw * (pr[i] - mup[336 + i]) / sdp[336 + i];
+    for (let j = 0; j < _sv.length; j++) {
+      const sv = _sv[j];
+      let d2 = 0;
+      for (let k = 0; k < x.length; k++) { const diff = x[k] - sv[k]; d2 += diff * diff; }
+      const kv = Math.exp(-gamma * d2);
+      px += kv * ax[j];
+      py += kv * ay[j];
+    }
+  } else {
+    const gl = extractPatchGray(rawL, ctxTinyL, 0, 0, 128, 64, 32, 16);
+    const gr = extractPatchGray(rawR, ctxTinyR, 0, 0, 128, 64, 32, 16);
+    const geo = [
+      frame.left.mp.x, frame.left.mp.y,
+      frame.right.mp.x, frame.right.mp.y,
+      frame.left.box[0], frame.left.box[1], frame.left.box[2],
+      frame.right.box[0], frame.right.box[1], frame.right.box[2],
+    ];
+    const { mu, sd, wx, wy } = personalModel;
+    px = wx[wx.length - 1]; py = wy[wy.length - 1];
+    for (let i = 0; i < 512; i++) {
+      const kL = i * 2, kR = i * 2 + 1;
+      const vL = (gl[i] - mu[kL]) / sd[kL];
+      const vR = (gr[i] - mu[kR]) / sd[kR];
+      px += vL * wx[kL] + vR * wx[kR];
+      py += vL * wy[kL] + vR * wy[kR];
+    }
+    for (let j = 0; j < 10; j++) {
+      const k = 1024 + j;
+      const v = (geo[j] * 1.5 - mu[k]) / sd[k];
+      px += v * wx[k];
+      py += v * wy[k];
+    }
   }
-  for (let j = 0; j < 10; j++) {
-    const k = 1024 + j;
-    const v = (geo[j] * 1.5 - mu[k]) / sd[k];
-    px += v * wx[k];
-    py += v * wy[k];
-  }
-  const sx = Math.max(0, Math.min(window.innerWidth, px * (window.innerWidth / (vw || window.innerWidth))));
-  const sy = Math.max(0, Math.min(window.innerHeight, py * (window.innerHeight / (vh || window.innerHeight))));
+  const sx = Math.max(0, Math.min(window.innerWidth, px * (window.innerWidth / vw)));
+  const sy = Math.max(0, Math.min(window.innerHeight, py * (window.innerHeight / vh)));
   if (!smoothPred) smoothPred = { x: sx, y: sy };
   else { smoothPred.x += 0.35 * (sx - smoothPred.x); smoothPred.y += 0.35 * (sy - smoothPred.y); }
   return smoothPred;
