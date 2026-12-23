@@ -417,7 +417,7 @@ $("btnSend").onclick = async () => {
   btn.textContent = "Sending…";
   st.textContent = "";
   try {
-    const body = samples.map((s) => JSON.stringify(s)).join("\n") + "\n";
+    const body = samples.map((s) => JSON.stringify(s)).join("\\n") + "\\n";
     const res = await fetch("/api/scope/upload", {
       method: "POST",
       headers: { "content-type": "application/x-ndjson" },
