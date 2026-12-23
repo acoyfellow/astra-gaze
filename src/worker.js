@@ -240,6 +240,8 @@ const PAGE = String.raw`<!doctype html>
       <button id="btnFs">Fullscreen (F)</button>
       <button id="btnRuler">Scale ruler</button>
       <button id="btnMeasure" disabled>Measure (5-pt)</button>
+      <label title="Personal Matérn-3/2 eye-crop model (/api/scope/model)"><input type="checkbox" id="usePersonal" checked> Personal 3/2</label>
+      <a href="/scope" style="color:var(--field);text-decoration:none;font:500 12px/1 var(--mono);padding:7px 9px;border:1px solid #38383d;border-radius:4px">Scope</a>
       <label title="S1 grounded online click adapter"><input type="checkbox" id="s1Adapt" checked> S1 adapt</label>
       <label title="Nearest-target Voronoi intent focus with hysteresis"><input type="checkbox" id="magnet" checked> Intent focus</label>
       <label title="Hands-free stare-to-click (650 ms dwell)"><input type="checkbox" id="dwell"> Dwell click</label>
@@ -981,14 +983,112 @@ $('copy').onclick=async()=>{
   setTimeout(()=>$('copy').textContent='Copy diagnostics JSON',2400);
 };
 $('fallback').onblur=()=>$('fallback').hidden=true;
+
+let personalModel = null;
+const pRawL = document.createElement('canvas'); pRawL.width = 128; pRawL.height = 64;
+const pRawR = document.createElement('canvas'); pRawR.width = 128; pRawR.height = 64;
+const pIrisL = document.createElement('canvas'); pIrisL.width = 24; pIrisL.height = 14;
+const pIrisR = document.createElement('canvas'); pIrisR.width = 24; pIrisR.height = 14;
+const pCtxRawL = pRawL.getContext('2d', { willReadFrequently: true });
+const pCtxRawR = pRawR.getContext('2d', { willReadFrequently: true });
+const pCtxIrisL = pIrisL.getContext('2d', { willReadFrequently: true });
+const pCtxIrisR = pIrisR.getContext('2d', { willReadFrequently: true });
+
+async function loadPersonalModel() {
+  try {
+    const dev = innerWidth > innerHeight ? 'desktop' : 'mobile';
+    const res = await fetch('/api/scope/model?device=' + dev, { cache: 'no-store' });
+    if (!res.ok) return null;
+    const m = await res.json();
+    if (m && m.schema === 'gaze.personal.eye-crop-rbf.v1' && Array.isArray(m.sv)) {
+      m._sv = m.sv.map(row => Float32Array.from(row));
+      personalModel = m;
+      return m;
+    }
+  } catch {}
+  return null;
+}
+
+function predictPersonalEyeCrop(res) {
+  const m = personalModel;
+  const lm = res?.faceLandmarks?.[0];
+  if (!m || !m._sv || !lm || lm.length < 478 || !cam.videoWidth || !cam.videoHeight) return null;
+  const vw = cam.videoWidth, vh = cam.videoHeight;
+  const cropEye = (idxA, idxB, irisIdx, dstCtx) => {
+    const ax = lm[idxA].x * vw, ay = lm[idxA].y * vh;
+    const bx = lm[idxB].x * vw, by = lm[idxB].y * vh;
+    const cx = (ax + bx) * 0.5, cy = (ay + by) * 0.5;
+    const eyeW = Math.max(40, Math.hypot(bx - ax, by - ay) * 1.9);
+    const eyeH = eyeW * 0.5;
+    const sx = clamp(cx - eyeW * 0.5, 0, Math.max(0, vw - eyeW));
+    const sy = clamp(cy - eyeH * 0.5, 0, Math.max(0, vh - eyeH));
+    dstCtx.drawImage(cam, sx, sy, eyeW, eyeH, 0, 0, 128, 64);
+    return { sx, sy, sw: eyeW, mx: ((lm[irisIdx].x * vw) - sx) * (128 / eyeW), my: ((lm[irisIdx].y * vh) - sy) * (64 / eyeH) };
+  };
+  const extractPatch = (src, dstCtx) => {
+    dstCtx.drawImage(src, 24, 10, 80, 44, 0, 0, 24, 14);
+    const d = dstCtx.getImageData(0, 0, 24, 14).data;
+    const out = new Float32Array(336);
+    let mean = 0;
+    for (let i = 0, p = 0; i < 336; i++, p += 4) { const v = (0.299 * d[p] + 0.587 * d[p + 1] + 0.114 * d[p + 2]) / 255; out[i] = v; mean += v; }
+    mean /= 336;
+    let sd = 0;
+    for (let i = 0; i < 336; i++) sd += (out[i] - mean) ** 2;
+    sd = Math.sqrt(sd / 336) + 1e-6;
+    for (let i = 0; i < 336; i++) out[i] = (out[i] - mean) / sd;
+    return out;
+  };
+  const lb = cropEye(33, 133, 468, pCtxRawL);
+  const rb = cropEye(362, 263, 473, pCtxRawR);
+  const pl = extractPatch(pRawL, pCtxIrisL);
+  const pr = extractPatch(pRawR, pCtxIrisR);
+  const mx = 0.5 * (lb.mx + rb.mx), my = 0.5 * (lb.my + rb.my);
+  const hx = 0.5 * (lb.sx + rb.sx), hy = 0.5 * (lb.sy + rb.sy);
+  const hs = 0.5 * (lb.sw + rb.sw);
+  const roll = (rb.sy - lb.sy) / (rb.sx - lb.sx + 1e-6);
+  const geo = [lb.mx, lb.my, rb.mx, rb.my, mx, my, hx, hy, hs, roll, mx * mx, my * my, mx * my, mx * hs, my * hs, mx * hx, my * hy];
+  const x = new Float32Array(17 + 672);
+  for (let i = 0; i < 17; i++) x[i] = (geo[i] - m.mug[i]) / m.sdg[i];
+  for (let i = 0; i < 336; i++) x[17 + i] = m.pw * (pl[i] - m.mup[i]) / m.sdp[i];
+  for (let i = 0; i < 336; i++) x[17 + 336 + i] = m.pw * (pr[i] - m.mup[336 + i]) / m.sdp[336 + i];
+  let px = 0, py = 0;
+  const isMatern = m.kernel === 'matern32';
+  for (let j = 0; j < m._sv.length; j++) {
+    const sv = m._sv[j];
+    let d2 = 0;
+    for (let k = 0; k < x.length; k++) { const diff = x[k] - sv[k]; d2 += diff * diff; }
+    let kv;
+    if (isMatern) { const s = 1.7320508 * m.gamma * Math.sqrt(d2); kv = (1 + s) * Math.exp(-s); }
+    else kv = Math.exp(-m.gamma * d2);
+    px += kv * m.ax[j];
+    py += kv * m.ay[j];
+  }
+  return [
+    clamp(px * (innerWidth / (m.vw || innerWidth)), 0, innerWidth - 1),
+    clamp(py * (innerHeight / (m.vh || innerHeight)), 0, innerHeight - 1),
+  ];
+}
+
 async function startCamera() {
   btnStart.disabled = true; if (btnStart2) btnStart2.disabled = true; sState.textContent = "loading model…";
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } }, audio: false });
+    const stream = await navigator.mediaDevices.getUserMedia({ video: { facingMode: "user", width: { ideal: 1920 }, height: { ideal: 1080 }, frameRate: { ideal: 60 } }, audio: false });
     cam.srcObject = stream; await cam.play();
     const vision = await FilesetResolver.forVisionTasks("https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.18/wasm");
     landmarker = await FaceLandmarker.createFromOptions(vision, { baseOptions: { modelAssetPath: "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task", delegate: "GPU" }, runningMode: "VIDEO", numFaces: 1, outputFaceBlendshapes: true, outputFacialTransformationMatrixes: true });
-    btnStart.hidden=true; running = true; btnCal.disabled = false; btnReset.disabled = false; sState.textContent = "ready"; startCalibration(); schedule();
+    btnStart.hidden=true; running = true; btnCal.disabled = false; btnReset.disabled = false;
+    const pm = $('usePersonal')?.checked ? await loadPersonalModel() : null;
+    if (pm) {
+      $('welcome')?.remove();
+      filter.setNoiseScale(pm.loocv?.rbfMedPx || 85);
+      if ($('btnMeasure')) $('btnMeasure').disabled = false;
+      spawnTargets();
+      sState.textContent = "personal 3/2 (" + pm.samples + "n · " + (pm.loocv?.rbfMedPx ?? "?") + "px)";
+      if ($('sGap')) $('sGap').textContent = (pm.loocv?.rbfMedPx ?? "—") + "px";
+      schedule();
+    } else {
+      sState.textContent = "ready"; startCalibration(); schedule();
+    }
   } catch (err) { sState.textContent = "error: " + (err?.message || err); cam.srcObject?.getTracks().forEach(t=>t.stop()); btnStart.disabled = btnStart2.disabled = false; }
 }
 let fc=0,fpsT0=performance.now(),lastVT=-1;
@@ -1026,12 +1126,16 @@ function loop(){
   if(lastPtr && f && (!reason || reason==='blink' || reason==='settling')){
     const p=wink.update(now/1000,f.lBlink,f.rBlink,lastPtr);if(p)fireClickAt(...p);
   }else if(reason)wink=new WinkClick();
-  if(reason || !model){
+  const usingPersonal = Boolean(personalModel && $('usePersonal')?.checked);
+  if(reason || (!usingPersonal && !model)){
     raw.hidden=true;history3=[];sState.textContent=reason || 'calibrate (C)';
     diagnose(res,f,reason,r);return;
   }
   lastFeat=f;lastGood=now;
-  const xy=applyS1(predict(model,f),f);r.raw=xy;
+  const personalXY = usingPersonal ? predictPersonalEyeCrop(res) : null;
+  const xy = personalXY || (model ? applyS1(predict(model,f),f) : null);
+  if(!xy){ raw.hidden=true; return; }
+  r.raw=xy;
   const bound=([x,y])=>[clamp(x,0,innerWidth-1),clamp(y,0,innerHeight-1)];
   raw.hidden=!$('dual').checked;place(raw,bound(xy));
   // 5-frame trimmed mean before velocity tests: strips single-frame MediaPipe iris spikes cleanly
