@@ -288,7 +288,7 @@ const PAGE = String.raw`<!doctype html>
         <h2>Continuous S1 Hillclimb</h2>
         <p>Every action you confirm — whether with your eyes, keyboard, or mouse — feeds the S1 grounding gate and nudges the 6 physical ray parameters toward your exact posture and screen geometry. Watch the HUD gap readout tighten as you work.</p>
         <h2>Drive Your Real macOS Cursor</h2>
-        <p>Want your eyes to move and click your actual Mac mouse cursor across every app? Run the 40-line local Quartz bridge on your Mac, then check OS Cursor in the top bar. Zero video ever leaves your machine; only (x, y, click) coordinates go over localhost.</p>
+        <p>Want your eyes to move and click your actual Mac mouse cursor across every app? Run the zero-dep CoreGraphics bridge on your Mac, then check OS Cursor in the top bar. Zero video ever leaves your machine; only (x, y, click) coordinates go over localhost.</p>
         <h2>Paste Your Own Text</h2>
         <p>Use the Load Clipboard action on the right to pull any article, spec, or notes from your clipboard directly into this hands-free reader, or dictate notes hands-free with the Mic Dictate button.</p>
         <h2>Why Calibration + Posture Both Matter</h2>
